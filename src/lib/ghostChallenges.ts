@@ -1,21 +1,23 @@
 import { doc, getDoc, collection, addDoc } from 'firebase/firestore';
-import { db } from './firebase';
+import { auth, db } from './firebase';
 
 export interface GhostData {
   id?: string;
+  creatorUid?: string;
   creatorName: string;
   exercise: string;
   goal: number;
-  timestamps: number[]; // e.g., [1200, 2500, 4100] (ms since start)
+  timestamps: number[];
   createdAt: number;
 }
 
-export async function saveGhostChallenge(ghost: Omit<GhostData, 'id' | 'createdAt'>): Promise<string | null> {
-  if (!db) return null;
+export async function saveGhostChallenge(ghost: Omit<GhostData, 'id' | 'createdAt' | 'creatorUid'>): Promise<string | null> {
+  if (!db || !auth?.currentUser) return null;
   try {
     const docRef = await addDoc(collection(db, 'challenges'), {
       ...ghost,
-      createdAt: Date.now()
+      creatorUid: auth.currentUser.uid,
+      createdAt: Date.now(),
     });
     return docRef.id;
   } catch (error) {

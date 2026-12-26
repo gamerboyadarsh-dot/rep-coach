@@ -37,11 +37,9 @@ export function AnimatedBackground({ paused }: Props) {
     return () => window.removeEventListener('mousemove', handleMouseMove);
   }, [paused, shouldReduceMotion, mouseX, mouseY]);
 
-  if (paused) return null; // Complete unmount to save CPU during workout
-
   const xOffset0 = useTransform(springX, v => v * 0.5);
   const yOffset0 = useTransform(springY, v => v * 0.5);
-  
+
   const xOffset1 = useTransform(springX, v => v * 1.5);
   const yOffset1 = useTransform(springY, v => v * 1.5);
 
@@ -51,8 +49,10 @@ export function AnimatedBackground({ paused }: Props) {
   const xOffset3 = useTransform(springX, v => v * 0.8);
   const yOffset3 = useTransform(springY, v => -v * 1.5);
 
+  if (paused) return null; // Complete unmount to save CPU during workout
+
   return (
-    <div className="fixed inset-0 z-[-1] overflow-hidden bg-slate-950 pointer-events-none">
+    <div className="fixed inset-0 z-[-1] overflow-hidden bg-[var(--color-bg-base)] pointer-events-none">
       {/* Grid Mesh */}
       <motion.div 
         className="absolute inset-[-10%] scanner-grid opacity-30"

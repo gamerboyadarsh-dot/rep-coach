@@ -1,18 +1,36 @@
-import React, { useEffect, useRef, useState, Suspense } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import React, { useEffect, useRef, useState, Suspense, useCallback } from 'react';
+import { AnimatePresence } from 'framer-motion';
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth } from './lib/firebase';
 import { SplashScreen } from './components/SplashScreen';
-import { usePoseDetection } from './hooks/usePoseDetection';
+import { usePoseDetection, type PoseFramePayload } from './hooks/usePoseDetection';
 import { useVoiceCommand } from './hooks/useVoiceCommand';
 import { getVisionCoachingAdvice } from './lib/genAI';
 import { rhythmEngine } from './lib/rhythmEngine';
-import { exerciseLogic } from './lib/exerciseRules';
 import { sfx } from './lib/sounds';
 import { loadGhostChallenge, type GhostData } from './lib/ghostChallenges';
-import type { ExerciseType, RepState, PushupState } from './lib/exerciseRules';
-import { CustomCursor } from './components/CustomCursor';
+import { loadCoachingEvents, loadMovementProfiles, loadStats, retryPendingSessionSync } from './lib/achievements';
+import { getAppSettings, updateAppSetting } from './lib/settings';
+import { MovementEngine } from './lib/movement/engine';
+import { getExerciseDefinition } from './lib/movement/exercises';
+import { WorkoutSessionController } from './lib/movement/sessionController';
+import {
+  computeCuePreferenceScores,
+  evaluateCoachingResponse,
+  selectSessionCue,
+} from './lib/movement/coaching';
+import type {
+  CoachingEventRecord,
+  ExerciseCueDefinition,
+  ExerciseType,
+  LandmarkConfidenceReport,
+  RepForensicRecord,
+  RepPhase,
+  TrackingQualityTier,
+  WorkoutSessionRecord,
+} from './lib/movement/types';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { AnimatedBackground } from './components/AnimatedBackground';
 import './App.css';
 
 const CameraView = React.lazy(() => import('./components/CameraView').then(m => ({ default: m.CameraView })));
@@ -22,156 +40,424 @@ const SessionSummary = React.lazy(() => import('./components/SessionSummary').th
 const AuthScreen = React.lazy(() => import('./components/AuthScreen').then(m => ({ default: m.AuthScreen })));
 const UserProfile = React.lazy(() => import('./components/UserProfile').then(m => ({ default: m.UserProfile })));
 const ExerciseGuide = React.lazy(() => import('./components/ExerciseGuide').then(m => ({ default: m.ExerciseGuide })));
+const MovementPassportView = React.lazy(() => import('./components/MovementPassportView').then(m => ({ default: m.MovementPassportView })));
+const AnalyticsView = React.lazy(() => import('./components/AnalyticsView').then(m => ({ default: m.AnalyticsView })));
+const WorkoutPlannerView = React.lazy(() => import('./components/WorkoutPlannerView').then(m => ({ default: m.WorkoutPlannerView })));
 const ARAvatar = React.lazy(() => import('./components/ARAvatar').then(m => ({ default: m.ARAvatar })));
 const AICoachChat = React.lazy(() => import('./components/AICoachChat').then(m => ({ default: m.AICoachChat })));
 
-// Loading Skeleton
 const FullScreenLoader = () => (
   <div className="flex flex-col items-center justify-center min-h-screen">
-    <div className="w-12 h-12 border-4 border-slate-700 border-t-lime-500 rounded-full animate-spin"></div>
+    <div className="w-10 h-10 border-4 border-slate-700 border-t-lime-500 rounded-full animate-spin" />
   </div>
 );
 
-import { AnimatedBackground } from './components/AnimatedBackground';
+type AppState =
+  | 'auth'
+  | 'selecting'
+  | 'passport'
+  | 'analytics'
+  | 'planner'
+  | 'guide'
+  | 'workout'
+  | 'summary'
+  | 'profile';
 
-type AppState = 'auth' | 'selecting' | 'workout' | 'summary' | 'profile' | 'guide';
+interface PendingCueTracker {
+  cue: ExerciseCueDefinition;
+  presentedAt: number;
+  preReps: RepForensicRecord[];
+  startRepCount: number;
+}
 
 function App() {
   const [appState, setAppState] = useState<AppState>('auth');
   const [isBooting, setIsBooting] = useState(true);
-  useEffect(() => {
-    const timer = setTimeout(() => setIsBooting(false), 1200);
-    return () => clearTimeout(timer);
-  }, []);
   const [authResolved, setAuthResolved] = useState(false);
   const [userId, setUserId] = useState<string | null>(null);
   const [username, setUsername] = useState<string | null>(null);
   const [userPhoto, setUserPhoto] = useState<string | null>(null);
   const [isGuest, setIsGuest] = useState(false);
+
   const [exercise, setExercise] = useState<ExerciseType>('squat');
   const [goal, setGoal] = useState<number | null>(null);
-  const [legalModal, setLegalModal] = useState<'privacy' | 'terms' | null>(null);
   const [ghostData, setGhostData] = useState<GhostData | null>(null);
+  const [legalModal, setLegalModal] = useState<'privacy' | 'terms' | null>(null);
+
+  // Settings-driven overlays
+  const [showSkeleton, setShowSkeleton] = useState(() => getAppSettings().showSkeletonOverlay);
+  const [showArAvatar, setShowArAvatar] = useState(() => getAppSettings().showArAvatar);
+  const [voiceControlEnabled, setVoiceControlEnabled] = useState(false);
+  const [rhythmModeEnabled, setRhythmModeEnabled] = useState(false);
+  const [rhythmRating, setRhythmRating] = useState<'PERFECT' | 'GOOD' | 'MISS' | null>(null);
+
+  // Authoritative Movement Engine & Session Controller refs
+  const engineRef = useRef<MovementEngine>(new MovementEngine('squat'));
+  const sessionCtrlRef = useRef<WorkoutSessionController>(new WorkoutSessionController());
+  const coachingEventsRef = useRef<CoachingEventRecord[]>([]);
+  const pendingCueRef = useRef<PendingCueTracker | null>(null);
+  const cuePrefsRef = useRef<Record<string, number>>({});
+  const userWeightRef = useRef<number>(70);
+  const frameBufferRef = useRef<string[]>([]);
+  const frameCounterRef = useRef(0);
+  const repTimestampsRef = useRef<number[]>([]);
+  const bestRepFramesRef = useRef<string[]>([]);
+  const consecutiveBadRepsRef = useRef(0);
+  const isVisionRequestActiveRef = useRef(false);
+  const lastViewRef = useRef<'front' | 'angled' | 'side'>('front');
+  const lastAspectRef = useRef<number>(16 / 9);
+  const goalTriggeredRef = useRef(false);
+
+  // Throttled HUD state
+  const [repCount, setRepCount] = useState(0);
+  const [holdSeconds, setHoldSeconds] = useState(0);
+  const [phase, setPhase] = useState<RepPhase>('setup');
+  const [errors, setErrors] = useState<string[]>([]);
+  const [formScore, setFormScore] = useState(100);
+  const [confidence, setConfidence] = useState<LandmarkConfidenceReport | null>(null);
+  const [trackingTier, setTrackingTier] = useState<TrackingQualityTier>('NOT_ASSESSED');
+  const [power, setPower] = useState(0);
+  const [activeCue, setActiveCue] = useState<ExerciseCueDefinition | null>(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [isPaused, setIsPaused] = useState(false);
+  const [isCalibrating, setIsCalibrating] = useState(true);
+  const [unscoredMode, setUnscoredMode] = useState(false);
+  const [completedSession, setCompletedSession] = useState<WorkoutSessionRecord | null>(null);
+  const [bestRepFrames, setBestRepFrames] = useState<string[]>([]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setIsBooting(false), 900);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     if (!auth) {
       setAuthResolved(true);
       return;
     }
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
+    const unsub = onAuthStateChanged(auth, user => {
       if (user) {
         setUserId(user.uid);
         setUsername(user.displayName || user.email || 'Athlete');
         setUserPhoto(user.photoURL || null);
         setIsGuest(false);
-        setAppState('selecting'); setAuthResolved(true);
+        setAppState('selecting');
       } else {
         setUserId(null);
         setUsername(null);
         setUserPhoto(null);
         setIsGuest(false);
         setAppState('auth');
-        setAuthResolved(true);
       }
+      setAuthResolved(true);
     });
-    return () => unsubscribe();
+    return () => unsub();
   }, []);
 
-  // Workout state
-  const [repCount, setRepCount] = useState(0);
-  const [exerciseState, setExerciseState] = useState<RepState | PushupState>('standing');
-  const [errors, setErrors] = useState<string[]>([]);
-  const [formScore, setFormScore] = useState(100);
-  const [startTime, setStartTime] = useState<number>(0);
-  const [workoutDuration, setWorkoutDuration] = useState<number>(0);
-  const [power, setPower] = useState(0);
+  useEffect(() => {
+    if (!userId || isGuest) return;
+    retryPendingSessionSync(userId, isGuest).catch(() => {});
+    const onOnline = () => {
+      retryPendingSessionSync(userId, isGuest).catch(() => {});
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [userId, isGuest]);
 
-  // Guard ref to prevent goal-completion firing multiple times
-  const goalReachedRef = useRef(false);
-  const frameBufferRef = useRef<string[]>([]);
-  const frameCounterRef = useRef<number>(0);
-  const repTimestampsRef = useRef<number[]>([]);
-  const consecutiveBadRepsRef = useRef(0);
-  const isCoachingRef = useRef(false);
-  const [bestRepFrames, setBestRepFrames] = useState<string[]>([]);
-  const [rhythmModeEnabled, setRhythmModeEnabled] = useState(false);
-  const [rhythmRating, setRhythmRating] = useState<'PERFECT' | 'GOOD' | 'MISS' | null>(null);
+  // Active clock ticker (pauses accurately!)
+  useEffect(() => {
+    if (appState !== 'workout' || isCalibrating || isPaused) return;
+    const id = window.setInterval(() => {
+      setElapsedSeconds(Math.round(sessionCtrlRef.current.getActiveDurationMs() / 1000));
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [appState, isCalibrating, isPaused]);
+
+  const finishSession = useCallback((reason: 'manual' | 'goal_reached' | 'interrupted') => {
+    if (sessionCtrlRef.current.isFinalized()) return;
+
+    // Close any pending coaching evaluation before saving
+    if (pendingCueRef.current) {
+      const pending = pendingCueRef.current;
+      const postReps = engineRef.current.getRepRecords().slice(pending.startRepCount);
+      const ev = evaluateCoachingResponse(
+        pending.cue,
+        pending.preReps,
+        postReps,
+        pending.presentedAt,
+        sessionCtrlRef.current.getSnapshot().sessionId
+      );
+      coachingEventsRef.current.push(ev);
+      pendingCueRef.current = null;
+    }
+
+    if (rhythmModeEnabled) rhythmEngine.stop();
+    sessionCtrlRef.current.complete(reason);
+    const def = getExerciseDefinition(engineRef.current.getExercise());
+    const record = sessionCtrlRef.current.buildRecord({
+      repRecords: engineRef.current.getRepRecords(),
+      holdBreakdown: def.trackingMode === 'hold' ? engineRef.current.getHoldBreakdown() : undefined,
+      coachingEvents: [...coachingEventsRef.current],
+      weightKg: userWeightRef.current,
+      cameraView: lastViewRef.current,
+      aspectRatio: lastAspectRef.current,
+    });
+    setBestRepFrames([...bestRepFramesRef.current]);
+    setCompletedSession(record);
+    stopCamera();
+    setAppState('summary');
+  }, [rhythmModeEnabled]);
+
+  const handlePoseFrame = useCallback((frame: PoseFramePayload) => {
+    if (appState !== 'workout') return;
+    if (isPaused) return;
+
+    const eng = engineRef.current;
+    const def = getExerciseDefinition(eng.getExercise());
+    lastAspectRef.current = frame.videoHeight > 0 ? frame.videoWidth / frame.videoHeight : 16 / 9;
+
+    const output = eng.processFrame(frame.landmarks, {
+      timestampMs: frame.timestampMs,
+      videoWidth: frame.videoWidth,
+      videoHeight: frame.videoHeight,
+      unscoredMode,
+    });
+
+    lastViewRef.current = output.confidence.cameraViewEstimate;
+    setConfidence(output.confidence);
+    setTrackingTier(output.trackingTier);
+    setPhase(output.phase);
+
+    if (isCalibrating) return;
+
+    setErrors(output.errors);
+    setFormScore(output.formScore);
+    setRepCount(output.repCount);
+    setHoldSeconds(output.holdSeconds);
+
+    // Optional local video replay buffer (ONLY when user opted in, composites real video + skeleton!)
+    const currentSettings = getAppSettings();
+    if (currentSettings.consentLocalReplay || (currentSettings.consentExternalVision && !isGuest)) {
+      frameCounterRef.current += 1;
+      if (frameCounterRef.current % 3 === 0) {
+        const snapshot = captureCompositeFrame(showSkeleton, 480);
+        if (snapshot) {
+          frameBufferRef.current.push(snapshot);
+          if (frameBufferRef.current.length > 20) frameBufferRef.current.shift();
+        }
+      }
+    }
+
+    if (output.completedRep) {
+      const rep = output.completedRep;
+      repTimestampsRef.current.push(sessionCtrlRef.current.getActiveDurationMs());
+      setPower(rep.power || 0);
+
+      if (rep.status === 'optimal' && currentSettings.consentLocalReplay) {
+        if (bestRepFramesRef.current.length === 0 || (rep.power || 0) >= 120) {
+          bestRepFramesRef.current = [...frameBufferRef.current];
+        }
+      }
+
+      if (rhythmModeEnabled) {
+        const rating = rhythmEngine.evaluateHit();
+        setRhythmRating(rating);
+        window.setTimeout(() => setRhythmRating(null), 900);
+      }
+
+      // Evaluate any pending adaptive coaching cue after 3 follow-up reps
+      const allReps = eng.getRepRecords();
+      if (pendingCueRef.current && allReps.length - pendingCueRef.current.startRepCount >= 3) {
+        const pending = pendingCueRef.current;
+        const postReps = allReps.slice(pending.startRepCount);
+        const ev = evaluateCoachingResponse(
+          pending.cue,
+          pending.preReps,
+          postReps,
+          pending.presentedAt,
+          sessionCtrlRef.current.getSnapshot().sessionId
+        );
+        coachingEventsRef.current.push(ev);
+        pendingCueRef.current = null;
+        setActiveCue(null);
+        eng.setActiveCue(undefined);
+      } else if (!pendingCueRef.current) {
+        const nextCue = selectSessionCue(eng.getExercise(), allReps, cuePrefsRef.current);
+        if (nextCue) {
+          pendingCueRef.current = {
+            cue: nextCue,
+            presentedAt: Date.now(),
+            preReps: allReps.slice(-3),
+            startRepCount: allReps.length,
+          };
+          setActiveCue(nextCue);
+          eng.setActiveCue(nextCue.id);
+          sfx.speakCue(nextCue.shortCue);
+        }
+      }
+
+      // Optional external AI vision snapshot (ONLY with explicit consent!)
+      if (rep.status === 'deviation_observed') {
+        consecutiveBadRepsRef.current += 1;
+        if (
+          consecutiveBadRepsRef.current >= 3 &&
+          currentSettings.consentExternalVision &&
+          !isGuest &&
+          !isVisionRequestActiveRef.current
+        ) {
+          const snap = frameBufferRef.current[frameBufferRef.current.length - 1];
+          if (snap) {
+            isVisionRequestActiveRef.current = true;
+            getVisionCoachingAdvice(snap, eng.getExercise(), {
+              consentGranted: true,
+              observations: rep.observations.map(o => o.label),
+              trackingStatus: rep.trackingTier,
+            }).then(advice => {
+              if (advice) sfx.speakCue(advice);
+              consecutiveBadRepsRef.current = 0;
+              window.setTimeout(() => { isVisionRequestActiveRef.current = false; }, 10_000);
+            });
+          }
+        }
+      } else if (rep.status === 'optimal') {
+        consecutiveBadRepsRef.current = 0;
+      }
+    }
+
+    // Unified automatic goal completion (computes identical activeDurationMs as manual!)
+    const currentProgress = def.trackingMode === 'hold' ? output.holdSeconds : output.repCount;
+    if (goal !== null && currentProgress >= goal && !goalTriggeredRef.current) {
+      goalTriggeredRef.current = true;
+      sessionCtrlRef.current.markGoalReached();
+      window.setTimeout(() => finishSession('goal_reached'), 600);
+    }
+  }, [appState, isPaused, isCalibrating, unscoredMode, goal, rhythmModeEnabled, showSkeleton, isGuest, finishSession]);
 
   const {
     isLoaded,
     landmarks,
-    poseConfidence,
     cameraCount,
     videoRef,
     canvasRef,
     startCamera,
     stopCamera,
     toggleCamera,
+    captureCompositeFrame,
     isFrontFacing,
     error: cameraError,
-  } = usePoseDetection();
+  } = usePoseDetection({
+    onFrame: handlePoseFrame,
+    drawSkeleton: showSkeleton,
+    emitReactLandmarks: showArAvatar, // Only emit 25fps landmarks to React if user enabled 3D AR Avatar
+  });
 
-  const [voiceControlEnabled, setVoiceControlEnabled] = useState(false);
   const { command, isListening } = useVoiceCommand(
     voiceControlEnabled && (appState === 'selecting' || appState === 'workout')
   );
 
-  const handleStartWorkout = async (selectedExercise: ExerciseType, selectedGoal: number | null, challenge?: GhostData) => {
+  const handleStartWorkout = async (
+    selectedExercise: ExerciseType,
+    selectedGoal: number | null,
+    challenge?: GhostData
+  ) => {
     setExercise(selectedExercise);
     setGoal(selectedGoal);
-    if (challenge) setGhostData(challenge);
-    else setGhostData(null);
-    exerciseLogic.reset();
-    goalReachedRef.current = false;
-    setRepCount(0);
-    setExerciseState(selectedExercise === 'pushup' ? 'up' : selectedExercise === 'plank' ? 'resting' : 'standing');
+    setGhostData(challenge ?? null);
+    setCompletedSession(null);
+    setIsCalibrating(true);
+    setIsPaused(false);
+    setUnscoredMode(false);
+    setActiveCue(null);
     setErrors([]);
     setFormScore(100);
-    setBestRepFrames([]);
+    setRepCount(0);
+    setHoldSeconds(0);
+    setElapsedSeconds(0);
+    setPower(0);
+    setConfidence(null);
+    setTrackingTier('NOT_ASSESSED');
+
+    coachingEventsRef.current = [];
+    pendingCueRef.current = null;
     frameBufferRef.current = [];
     frameCounterRef.current = 0;
     repTimestampsRef.current = [];
+    bestRepFramesRef.current = [];
     consecutiveBadRepsRef.current = 0;
-    isCoachingRef.current = false;
+    goalTriggeredRef.current = false;
+
+    let baseline = null;
+    if (userId) {
+      try {
+        const [profiles, events, stats] = await Promise.all([
+          loadMovementProfiles(userId, isGuest),
+          loadCoachingEvents(userId, isGuest),
+          loadStats(userId, isGuest),
+        ]);
+        baseline = profiles.find(p => p.exercise === selectedExercise) || null;
+        cuePrefsRef.current = computeCuePreferenceScores(events);
+        userWeightRef.current = stats.weight || 70;
+      } catch {
+        // non-fatal
+      }
+    }
+
+    engineRef.current.reset(selectedExercise, baseline);
+    engineRef.current.setPreferredCueScores(cuePrefsRef.current);
+    sessionCtrlRef.current.prepare(selectedExercise, selectedGoal, false);
+    sessionCtrlRef.current.enterCalibration();
     setAppState('workout');
-    setStartTime(Date.now());
-    setWorkoutDuration(0);
-    if (rhythmModeEnabled) rhythmEngine.start();
 
     try {
       await startCamera();
     } catch (err) {
       console.error('Failed to start camera', err);
+      sessionCtrlRef.current.markError();
     }
   };
 
-  const handleEndSession = () => {
+  const handleBeginScored = (freeMode = false) => {
     sfx.playClick();
-    if (rhythmModeEnabled) rhythmEngine.stop();
-    stopCamera();
-    setWorkoutDuration(Math.round((Date.now() - startTime) / 1000));
-    setAppState('summary');
+    setUnscoredMode(freeMode);
+    setIsCalibrating(false);
+    setIsPaused(false);
+    sessionCtrlRef.current.start(Date.now(), freeMode);
+    if (rhythmModeEnabled) rhythmEngine.start();
+  };
+
+  const handleTogglePause = () => {
+    sfx.playClick();
+    setIsPaused(prev => {
+      if (!prev) {
+        sessionCtrlRef.current.pause();
+        if (rhythmModeEnabled) rhythmEngine.stop();
+        return true;
+      } else {
+        sessionCtrlRef.current.resume();
+        if (rhythmModeEnabled) rhythmEngine.start();
+        return false;
+      }
+    });
   };
 
   useEffect(() => {
     if (!command) return;
-    
     if (appState === 'selecting') {
       if (command === 'start_squats') handleStartWorkout('squat', null);
       if (command === 'start_pushups') handleStartWorkout('pushup', null);
       if (command === 'start_plank') handleStartWorkout('plank', null);
       if (command === 'start_jumping_jacks') handleStartWorkout('jumping_jack', null);
-    } else if (appState === 'workout') {
-      if (command === 'finish_workout') handleEndSession();
+    } else if (appState === 'workout' && command === 'finish_workout') {
+      finishSession('manual');
     }
   }, [command, appState]);
 
   useEffect(() => {
-    const urlParams = new URLSearchParams(window.location.search);
-    const challengeId = urlParams.get('challenge');
+    const params = new URLSearchParams(window.location.search);
+    const challengeId = params.get('challenge');
     if (challengeId && appState === 'selecting') {
       loadGhostChallenge(challengeId).then(data => {
-        if (data && confirm(`Race against ${data.creatorName}'s ghost doing ${data.goal} reps?`)) {
+        if (data && confirm(`Race against ${data.creatorName}'s ghost (${data.goal} ${data.exercise})?`)) {
           handleStartWorkout(data.exercise as ExerciseType, data.goal, data);
           window.history.replaceState({}, document.title, window.location.pathname);
         }
@@ -179,212 +465,153 @@ function App() {
     }
   }, [appState]);
 
-  // Main pose processing loop — runs on every landmark update (~25fps)
-  useEffect(() => {
-    if (appState !== 'workout' || !landmarks || landmarks.length === 0) return;
-
-    let result: { state: RepState | PushupState; errors: string[]; currentRep?: unknown };
-
-    if (exercise === 'squat') {
-      result = exerciseLogic.processSquatFrame(landmarks);
-    } else if (exercise === 'pushup') {
-      result = exerciseLogic.processPushupFrame(landmarks);
-    } else if (exercise === 'plank') {
-      result = exerciseLogic.processPlankFrame(landmarks);
-    } else {
-      result = exerciseLogic.processJumpingJackFrame(landmarks);
-    }
-
-    setExerciseState(result.state);
-    setErrors(result.errors);
-
-    const currentReps = exerciseLogic.getRepCount();
-    setRepCount(currentReps);
-    setFormScore(exerciseLogic.getFormScore());
-
-    if (currentReps > repTimestampsRef.current.length) {
-      repTimestampsRef.current.push(Date.now() - startTime);
-      
-      const currentFormScore = exerciseLogic.getFormScore();
-      if (currentFormScore < 100) {
-        consecutiveBadRepsRef.current += 1;
-        if (consecutiveBadRepsRef.current >= 3 && !isCoachingRef.current) {
-          isCoachingRef.current = true;
-          const frame = frameBufferRef.current[frameBufferRef.current.length - 1];
-          if (frame) {
-            getVisionCoachingAdvice(frame, exercise).then(advice => {
-              if (advice) {
-                sfx.speakCue("Coach says: " + advice);
-              }
-              consecutiveBadRepsRef.current = 0;
-              setTimeout(() => { isCoachingRef.current = false; }, 8000); // 8s cooldown
-            });
-          } else {
-            isCoachingRef.current = false;
-          }
-        }
-      } else {
-        consecutiveBadRepsRef.current = 0; // reset on good form
-      }
-
-      if (rhythmModeEnabled) {
-        const rating = rhythmEngine.evaluateHit();
-        setRhythmRating(rating);
-        setTimeout(() => setRhythmRating(null), 1000);
-      }
-    }
-    
-    const results = exerciseLogic.getResults();
-    if (results.length > 0) {
-      setPower(results[results.length - 1].power || 0);
-    }
-
-    // Capture frame for replay buffer (~8 fps)
-    frameCounterRef.current++;
-    if (frameCounterRef.current % 3 === 0 && canvasRef.current) {
-      try {
-        const frame = canvasRef.current.toDataURL('image/jpeg', 0.4);
-        frameBufferRef.current.push(frame);
-        if (frameBufferRef.current.length > 20) {
-          frameBufferRef.current.shift();
-        }
-      } catch (e) {
-        // ignore tainted canvas issues
-      }
-    }
-
-    // Save perfect rep
-    if (result.currentRep) {
-      const rep = result.currentRep as any;
-      if (rep.goodForm) {
-        if (bestRepFrames.length === 0 || rep.power > 150) {
-          setBestRepFrames([...frameBufferRef.current]);
-        }
-      }
-    }
-
-    // Goal completion — guarded against re-entry
-    if (goal !== null && currentReps >= goal && !goalReachedRef.current) {
-      goalReachedRef.current = true;
-      setTimeout(() => {
-        stopCamera();
-        setAppState('summary');
-      }, 1000);
-    }
-  }, [landmarks, exercise, appState, goal, stopCamera]);
-  // Determine Aurora theme based on current exercise
-  const auroraVars = React.useMemo(() => {
-    if (appState !== 'workout') return {} as React.CSSProperties;
-    switch (exercise) {
-      case 'squat': // Purple/Blue
-        return { '--aurora-c1': '168, 85, 247', '--aurora-c2': '59, 130, 246', '--aurora-c3': '139, 92, 246' } as React.CSSProperties;
-      case 'pushup': // Intense Red/Orange
-        return { '--aurora-c1': '239, 68, 68', '--aurora-c2': '249, 115, 22', '--aurora-c3': '220, 38, 38' } as React.CSSProperties;
-      case 'jumping_jack': // Cyan/Green
-        return { '--aurora-c1': '14, 165, 233', '--aurora-c2': '34, 197, 94', '--aurora-c3': '6, 182, 212' } as React.CSSProperties;
-      default:
-        return {} as React.CSSProperties;
-    }
-  }, [appState, exercise]);
-
-  const [scrolled, setScrolled] = useState(false);
-
-  useEffect(() => {
-    const handleScroll = () => {
-      setScrolled(window.scrollY > 20);
-    };
-    
-    // Global mouse tracking for CSS reactive lighting (Phase 10)
-    const handleMouseMove = (e: MouseEvent) => {
-      if (window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
-        document.documentElement.style.setProperty('--mouse-x', `${e.clientX}px`);
-        document.documentElement.style.setProperty('--mouse-y', `${e.clientY}px`);
-      }
-    };
-
-    window.addEventListener('scroll', handleScroll, { passive: true });
-    window.addEventListener('mousemove', handleMouseMove, { passive: true });
-    
-    return () => {
-      window.removeEventListener('scroll', handleScroll);
-      window.removeEventListener('mousemove', handleMouseMove);
-    };
-  }, []);
+  const navItems: Array<{ id: AppState; label: string }> = [
+    { id: 'selecting', label: 'Dashboard' },
+    { id: 'passport', label: 'Passport' },
+    { id: 'analytics', label: 'Analytics' },
+    { id: 'planner', label: 'Planner' },
+    { id: 'guide', label: 'Library' },
+  ];
 
   return (
     <ErrorBoundary>
-      <CustomCursor />
       <Suspense fallback={<FullScreenLoader />}>
-        <div className="flex flex-col min-h-screen bg-transparent text-white font-sans selection:bg-lime-500/30 overflow-x-hidden relative z-0" style={auroraVars}>
-          
+        <div className="flex flex-col min-h-screen bg-transparent font-sans overflow-x-hidden relative z-0">
           <AnimatedBackground paused={appState === 'workout'} />
-            <SplashScreen isVisible={isBooting || !authResolved} />
+          <SplashScreen isVisible={isBooting || !authResolved} />
           <div className="noise-overlay" />
 
-          {/* Navigation Bar */}
+          {/* Clean Top Navigation */}
           {appState !== 'auth' && appState !== 'workout' && (
-            <nav className={`fixed top-0 left-0 right-0 p-4 sm:p-6 flex justify-between items-center z-50 pointer-events-none transition-all duration-500 ${scrolled ? 'backdrop-blur-xl bg-slate-900/40 shadow-lg shadow-black/20 border-b border-white/5' : 'backdrop-blur-none bg-transparent'}`}>
-              <div className="flex items-center gap-2 pointer-events-auto cursor-pointer" onClick={() => setAppState('selecting')}>
-                <div className="w-10 h-10 bg-gradient-to-tr from-lime-600 to-purple-600 rounded-xl flex items-center justify-center shadow-lg shadow-blue-500/20">
-                  <img src="/repcoach-icon.svg" className="w-6 h-6 text-white" alt="RepCoach" />
+            <nav className="fixed top-0 left-0 right-0 px-4 sm:px-6 py-3 flex justify-between items-center z-50 backdrop-blur-xl bg-[var(--color-bg-base)]/80 border-b border-[var(--color-surface-border)]">
+              <button
+                onClick={() => { sfx.playClick(); setAppState('selecting'); }}
+                className="flex items-center gap-2.5 cursor-pointer"
+              >
+                <div className="w-9 h-9 bg-lime-500 rounded-xl flex items-center justify-center shadow">
+                  <img src="/repcoach-icon.svg" className="w-5 h-5" alt="RepCoach" />
                 </div>
-                <span className="font-black text-xl tracking-tight bg-clip-text text-transparent bg-gradient-to-r from-white to-slate-400 hidden sm:block">
-                  Rep Coach
+                <span className="font-black text-lg tracking-tight text-white hidden sm:inline">
+                  RepCoach
                 </span>
+              </button>
+
+              <div className="hidden md:flex items-center gap-1 bg-slate-900/50 p-1 rounded-xl border border-white/10">
+                {navItems.map(item => (
+                  <button
+                    key={item.id}
+                    onClick={() => { sfx.playClick(); setAppState(item.id); }}
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                      appState === item.id
+                        ? 'bg-lime-500 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
               </div>
 
-              <div className="pointer-events-auto flex gap-4">
-                {appState === 'selecting' && (
-                  <motion.button whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }} 
-                    onClick={() => { sfx.playClick(); setAppState('guide'); }}
-                    className="flex items-center gap-2 bg-slate-800/80 hover:bg-slate-700/80 backdrop-blur-md px-4 py-2 rounded-full border border-slate-700 transition-all shadow-lg active:scale-95"
-                  >
-                    <span className="font-bold text-sm">Guide</span>
-                  </motion.button>
+              <button
+                onClick={() => {
+                  sfx.playClick();
+                  setAppState(appState === 'profile' ? 'selecting' : 'profile');
+                }}
+                className="flex items-center gap-2.5 bg-slate-900/70 hover:bg-slate-800 pl-1.5 pr-3.5 py-1 rounded-full border border-white/10 transition-colors"
+              >
+                {userPhoto ? (
+                  <img src={userPhoto} alt="Profile" className="w-7 h-7 rounded-full object-cover" />
+                ) : (
+                  <div className="w-7 h-7 rounded-full bg-lime-500 text-slate-950 flex items-center justify-center font-bold text-xs">
+                    {username ? username.charAt(0).toUpperCase() : 'U'}
+                  </div>
                 )}
-                <motion.button whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }} 
-                  onClick={() => {
-                    sfx.playClick();
-                    setAppState(appState === 'profile' ? 'selecting' : 'profile');
-                  }}
-                  className="flex items-center gap-3 bg-slate-800/80 hover:bg-slate-700/80 backdrop-blur-md pl-2 pr-4 py-1.5 rounded-full border border-slate-700 transition-all shadow-lg group active:scale-95"
-                >
-                  {userPhoto ? (
-                    <img src={userPhoto} alt="Profile" className="w-8 h-8 rounded-full border border-slate-600" />
-                  ) : (
-                    <div className="w-8 h-8 rounded-full bg-lime-600 flex items-center justify-center font-bold text-sm">
-                      {username ? username.charAt(0).toUpperCase() : 'U'}
-                    </div>
-                  )}
-                  <span className="font-bold text-sm text-slate-200 group-hover:text-white transition-colors">
-                    {appState === 'profile' ? 'Back' : 'Profile'}
-                  </span>
-                </motion.button>
-              </div>
+                <span className="font-semibold text-xs text-white">
+                  {appState === 'profile' ? 'Back' : 'Profile'}
+                </span>
+              </button>
             </nav>
+          )}
+
+          {/* Mobile quick nav bar */}
+          {appState !== 'auth' && appState !== 'workout' && (
+            <div className="md:hidden fixed top-[57px] left-0 right-0 z-40 px-3 py-1.5 flex gap-1.5 overflow-x-auto backdrop-blur-xl bg-[var(--color-bg-base)]/80 border-b border-[var(--color-surface-border)]">
+              {navItems.map(item => (
+                <button
+                  key={item.id}
+                  onClick={() => setAppState(item.id)}
+                  className={`px-3 py-1 rounded-lg text-[11px] font-semibold shrink-0 ${
+                    appState === item.id ? 'bg-lime-500 text-slate-950' : 'text-slate-300 bg-white/5'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
           )}
 
           <AnimatePresence mode="wait">
             {appState === 'auth' && (
-              <AuthScreen 
+              <AuthScreen
                 key="auth"
                 onLogin={(uid, uname, photo, guest) => {
                   sfx.playClick();
-                  setIsGuest(!!guest);
+                  setIsGuest(Boolean(guest));
                   setUserId(uid);
                   setUsername(uname);
                   setUserPhoto(photo || null);
                   setAppState('selecting');
-                }} 
+                }}
+              />
+            )}
+
+            {appState === 'selecting' && userId && username && (
+              <ExerciseSelector
+                key="selecting"
+                userId={userId}
+                isGuest={isGuest}
+                username={username}
+                isListening={isListening}
+                voiceControlEnabled={voiceControlEnabled}
+                onToggleVoiceControl={() => setVoiceControlEnabled(v => !v)}
+                rhythmModeEnabled={rhythmModeEnabled}
+                onToggleRhythmMode={() => setRhythmModeEnabled(v => !v)}
+                onSelect={(ex, selectedGoal) => handleStartWorkout(ex, selectedGoal)}
+                onPhotoUpdate={p => setUserPhoto(p)}
+                onOpenPassport={() => setAppState('passport')}
+                onOpenAnalytics={() => setAppState('analytics')}
+                onOpenPlanner={() => setAppState('planner')}
+              />
+            )}
+
+            {appState === 'passport' && userId && (
+              <MovementPassportView
+                key="passport"
+                userId={userId}
+                isGuest={isGuest}
+                onStartCalibration={ex => handleStartWorkout(ex, 5)}
+              />
+            )}
+
+            {appState === 'analytics' && userId && username && (
+              <AnalyticsView key="analytics" userId={userId} isGuest={isGuest} username={username} />
+            )}
+
+            {appState === 'planner' && userId && (
+              <WorkoutPlannerView
+                key="planner"
+                userId={userId}
+                isGuest={isGuest}
+                onStartPlanExercise={(ex, target) => handleStartWorkout(ex, target)}
               />
             )}
 
             {appState === 'guide' && (
-              <ExerciseGuide key="guide" />
+              <ExerciseGuide key="guide" onStartExercise={ex => handleStartWorkout(ex, null)} />
             )}
 
             {appState === 'profile' && userId && username && (
-              <UserProfile 
+              <UserProfile
                 key="profile"
                 userId={userId}
                 isGuest={isGuest}
@@ -398,33 +625,13 @@ function App() {
                     setAppState('auth');
                   }
                 }}
-                onPhotoUpdate={(newPhoto) => setUserPhoto(newPhoto)}
-              />
-            )}
-
-            {appState === 'selecting' && userId && username && (
-              <ExerciseSelector 
-                key="selecting"
-                userId={userId}
-                isGuest={isGuest}
-                username={username || 'Guest'}
-                isListening={isListening}
-                voiceControlEnabled={voiceControlEnabled}
-                onToggleVoiceControl={() => setVoiceControlEnabled(v => !v)}
-                rhythmModeEnabled={rhythmModeEnabled}
-                onToggleRhythmMode={() => setRhythmModeEnabled(v => !v)}
-                onSelect={(ex, selectedGoal) => {
-                  setExercise(ex);
-                  setGoal(selectedGoal);
-                  handleStartWorkout(ex, selectedGoal);
-                }}
-                onPhotoUpdate={(p) => setUserPhoto(p)}
+                onPhotoUpdate={p => setUserPhoto(p)}
               />
             )}
 
             {appState === 'workout' && (
               <div key="workout" className="fixed inset-0 bg-black z-50">
-                <CameraView 
+                <CameraView
                   videoRef={videoRef}
                   canvasRef={canvasRef}
                   isLoaded={isLoaded}
@@ -433,97 +640,116 @@ function App() {
                   cameraCount={cameraCount}
                   onToggleCamera={toggleCamera}
                 />
-                
+
                 {isLoaded && (
                   <>
-                    <ARAvatar landmarks={landmarks} />
-
+                    {showArAvatar && <ARAvatar landmarks={landmarks} />}
                     <WorkoutHUD
                       exercise={exercise}
                       repCount={repCount}
-                      state={exerciseState}
+                      holdSeconds={holdSeconds}
+                      holdBreakdown={exercise === 'plank' ? engineRef.current.getHoldBreakdown() : undefined}
+                      phase={phase}
                       errors={errors}
                       formScore={formScore}
-                      poseConfidence={poseConfidence}
-                      streak={exerciseLogic.getCurrentStreak()}
+                      confidence={confidence}
+                      trackingTier={trackingTier}
+                      streak={engineRef.current.getCurrentStreak()}
                       goal={goal}
                       power={power}
+                      activeCue={activeCue}
                       ghostData={ghostData}
-                      startTime={startTime}
+                      elapsedSeconds={elapsedSeconds}
+                      isPaused={isPaused}
+                      onTogglePause={handleTogglePause}
+                      showSkeleton={showSkeleton}
+                      onToggleSkeleton={() => {
+                        setShowSkeleton(v => {
+                          const n = !v;
+                          updateAppSetting('showSkeletonOverlay', n);
+                          return n;
+                        });
+                      }}
+                      showArAvatar={showArAvatar}
+                      onToggleArAvatar={() => {
+                        setShowArAvatar(v => {
+                          const n = !v;
+                          updateAppSetting('showArAvatar', n);
+                          return n;
+                        });
+                      }}
+                      isCalibrating={isCalibrating}
+                      unscoredMode={unscoredMode}
+                      onBeginScored={handleBeginScored}
                       voiceControlEnabled={voiceControlEnabled}
                       onToggleVoiceControl={() => setVoiceControlEnabled(v => !v)}
                       rhythmModeEnabled={rhythmModeEnabled}
                       rhythmRating={rhythmRating}
-                      onEndSession={handleEndSession}
+                      onEndSession={() => finishSession('manual')}
                     />
                   </>
                 )}
               </div>
             )}
 
-            {appState === 'summary' && userId && username && (
+            {appState === 'summary' && userId && username && completedSession && (
               <SessionSummary
                 key="summary"
                 userId={userId}
                 isGuest={isGuest}
                 username={username}
-                results={exerciseLogic.getResults()}
-                exercise={exercise}
-                durationSeconds={workoutDuration}
+                session={completedSession}
                 bestRepFrames={bestRepFrames}
                 repTimestamps={repTimestampsRef.current}
                 onRestart={() => setAppState('selecting')}
+                onOpenAnalytics={() => setAppState('analytics')}
               />
             )}
           </AnimatePresence>
 
-          {/* Footer */}
           {appState !== 'workout' && (
-            <footer className="w-full py-6 text-center text-slate-500 text-sm mt-auto relative z-10 border-t border-slate-800/50 bg-slate-950/80 backdrop-blur-sm">
-              <p>Copyright © 2026 Rep Coach.</p>
+            <footer className="w-full py-6 text-center text-slate-500 text-xs mt-auto relative z-10 border-t border-[var(--color-surface-border)]">
+              <p>RepCoach — Personal Movement Intelligence. Observational fitness coaching, not a medical device.</p>
               <div className="flex justify-center gap-4 mt-2">
-                <motion.button whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }} onClick={() => setLegalModal('privacy')} className="hover:text-lime-400 transition-colors">Privacy Policy</motion.button>
-                <span>|</span>
-                <motion.button whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }} onClick={() => setLegalModal('terms')} className="hover:text-lime-400 transition-colors">Terms of Service</motion.button>
+                <button onClick={() => setLegalModal('privacy')} className="hover:text-lime-400">Privacy Policy</button>
+                <span>•</span>
+                <button onClick={() => setLegalModal('terms')} className="hover:text-lime-400">Terms of Service</button>
               </div>
             </footer>
           )}
 
-          {/* Legal Modal */}
           {legalModal && (
             <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[100] flex items-center justify-center p-4">
-              <div className="bg-slate-900 border border-slate-700 w-full max-w-2xl rounded-2xl p-6 shadow-2xl overflow-y-auto max-h-[80vh]">
-                <h2 className="text-2xl font-bold text-white mb-4">
+              <div className="surface-float border border-white/10 w-full max-w-2xl rounded-2xl p-6 max-h-[80vh] overflow-y-auto space-y-4">
+                <h2 className="text-xl font-bold text-white">
                   {legalModal === 'privacy' ? 'Privacy Policy' : 'Terms of Service'}
                 </h2>
-                <div className="text-slate-300 text-sm space-y-4 mb-6">
+                <div className="text-slate-300 text-sm space-y-3 leading-relaxed">
                   {legalModal === 'privacy' ? (
                     <>
-                      <p><strong>1. Data Collection:</strong> We collect basic account information via Firebase Authentication (email, name, profile picture) and workout statistics to provide you with your fitness dashboard.</p>
-                      <p><strong>2. Local Processing:</strong> All AI pose detection and camera feeds are processed locally in your browser. Video feeds are never recorded or sent to any server.</p>
-                      <p><strong>3. Data Sharing:</strong> We do not sell or share your personal data with any third parties.</p>
-                      <p><strong>4. Contact:</strong> For privacy inquiries, please contact gamerboyadarsh@gmail.com.</p>
+                      <p><strong>1. Local-First Pose Processing:</strong> Core pose estimation, repetition tracking, confidence assessment, Rep Forensics, and Movement Passport calculations run locally in your browser. Camera frames never leave your device during normal tracking.</p>
+                      <p><strong>2. Explicit Consent for External AI:</strong> Sending a camera snapshot or attachment to the server-side AI endpoints (/api/vision-coach or /api/coach) requires explicit user opt-in. Images are not persisted by RepCoach.</p>
+                      <p><strong>3. Data Control:</strong> You can export all recorded data as JSON or permanently delete your cloud/local records at any time from Profile → Privacy & Data Controls.</p>
                     </>
                   ) : (
                     <>
-                      <p><strong>1. Acceptance of Terms:</strong> By using Rep Coach, you agree to these Terms of Service.</p>
-                      <p><strong>2. Health Disclaimer:</strong> Rep Coach is an AI-powered fitness tool, not a medical device. Always consult with a physician before starting any exercise program. You assume all risks associated with the physical activities tracked by this application.</p>
-                      <p><strong>3. Service Availability:</strong> We strive to keep the app online, but provide the service "as is" without guarantees of uptime.</p>
-                      <p><strong>4. Account Responsibility:</strong> You are responsible for maintaining the security of your account credentials.</p>
+                      <p><strong>1. Observational Fitness Tool:</strong> RepCoach is an educational and observational fitness coaching platform, not a medical diagnostic device.</p>
+                      <p><strong>2. Stop on Discomfort:</strong> Never ignore pain, dizziness, chest discomfort, or unusual symptoms. Consult a qualified healthcare professional before starting an exercise program.</p>
+                      <p><strong>3. Accuracy Limitations:</strong> Computer vision measurements depend on camera angle, lighting, framing, and occlusion. Low-confidence observations are labeled Uncertain or Not Assessed rather than penalized.</p>
                     </>
                   )}
                 </div>
-                <motion.button whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }} 
+                <button
                   onClick={() => setLegalModal(null)}
-                  className="w-full bg-lime-600 hover:bg-lime-500 text-white font-bold py-3 rounded-xl transition-all"
+                  className="w-full bg-lime-500 hover:bg-lime-400 text-slate-950 font-bold py-2.5 rounded-xl"
                 >
                   Close
-                </motion.button>
+                </button>
               </div>
             </div>
           )}
 
-          <AICoachChat />
+          {appState !== 'workout' && <AICoachChat userId={userId} isGuest={isGuest} />}
         </div>
       </Suspense>
     </ErrorBoundary>

@@ -1,22 +1,14 @@
-import { StrictMode } from 'react'
-import { createRoot } from 'react-dom/client'
-import './index.css'
-import App from './App.tsx'
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import './index.css';
+import App from './App.tsx';
+import { getThemeMode, setThemeMode } from './lib/settings';
 
-if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.getRegistrations().then((registrations) => {
-    if (registrations.length > 0 && !sessionStorage.getItem('sw_cleared')) {
-      for (let registration of registrations) {
-        registration.unregister();
-      }
-      sessionStorage.setItem('sw_cleared', 'true');
-      window.location.reload();
-    }
-  });
-}
+// Apply saved theme token class before initial paint
+setThemeMode(getThemeMode());
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />
-  </StrictMode>,
-)
+  </StrictMode>
+);

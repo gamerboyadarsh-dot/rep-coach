@@ -1,48 +1,69 @@
-import { useEffect, useState } from 'react';
+import type { TrackingQualityTier } from '../lib/movement/types';
 
 interface Props {
   errors: string[];
+  trackingTier?: TrackingQualityTier;
+  activeCue?: string | null;
 }
 
-// Map error codes to user-friendly messages and colors
 const errorMap: Record<string, { message: string; type: 'warning' | 'error' }> = {
-  shallow_squat: { message: 'GO DEEPER', type: 'warning' },
-  knees_caving_in: { message: 'KNEES CAVING IN - PUSH OUT', type: 'error' },
-  hips_sagging: { message: 'HIPS SAGGING - KEEP CORE TIGHT', type: 'error' },
-  partial_rep: { message: 'PARTIAL REP - GO ALL THE WAY', type: 'warning' },
-  lazy_legs: { message: 'JUMP YOUR LEGS OUT WIDER!', type: 'warning' },
+  shallow_squat: { message: 'Lower slightly deeper if comfortable', type: 'warning' },
+  shallow_lunge: { message: 'Bend slightly deeper if comfortable', type: 'warning' },
+  knees_caving_in: { message: 'Guide knees outward over your toes', type: 'error' },
+  hips_sagging: { message: 'Brace midsection — hips dropped', type: 'warning' },
+  sagging_hips: { message: 'Lift hips slightly to level your line', type: 'error' },
+  piked_hips: { message: 'Lower hips slightly to level your line', type: 'warning' },
+  poor_alignment: { message: 'Adjust torso alignment', type: 'warning' },
+  partial_rep: { message: 'Aim for fuller range if comfortable', type: 'warning' },
+  fast_descent: { message: 'Slow your lowering phase for control', type: 'warning' },
+  fast_lowering: { message: 'Lower more slowly for steadier tempo', type: 'warning' },
+  low_arms: { message: 'Raise arms higher overhead', type: 'warning' },
+  lazy_legs: { message: 'Step or jump feet slightly wider', type: 'warning' },
+  asymmetric_depth: { message: 'Notice left–right depth difference', type: 'warning' },
+  asymmetric_curl: { message: 'Notice left–right timing difference', type: 'warning' },
+  asymmetric_press: { message: 'Keep both hands rising evenly', type: 'warning' },
 };
 
-export function FormFeedback({ errors }: Props) {
-  const [currentMessage, setCurrentMessage] = useState<{ id: number; message: string; type: 'warning' | 'error' } | null>(null);
-
-  useEffect(() => {
-    if (errors.length > 0) {
-      const errorData = errorMap[errors[0]] || { message: 'FORM ERROR', type: 'warning' };
-      setCurrentMessage({ id: Date.now(), ...errorData });
-    } else {
-      setCurrentMessage(null);
-    }
-  }, [errors]);
-
-  if (!currentMessage) {
+export function FormFeedback({ errors, trackingTier = 'GOOD_TRACKING', activeCue }: Props) {
+  if (trackingTier === 'NOT_ASSESSED') {
     return (
-      <div className="absolute top-24 left-1/2 -translate-x-1/2 z-20 transition-all">
-        <div className="hud-panel px-6 py-2 border-[var(--color-hud-cyan)] bg-[var(--color-hud-bg)]/80 text-[var(--color-hud-cyan)] caption-enter shadow-[0_0_20px_rgba(34,211,238,0.5)] scale-110">
-          <span className="font-black tracking-widest text-lg drop-shadow-md">FORM: OPTIMAL</span>
-        </div>
+      <div className="mx-auto mt-2 hud-panel px-5 py-2 border border-amber-400/40 bg-slate-950/85 text-amber-300 shadow-lg">
+        <span className="font-bold tracking-wide text-xs sm:text-sm uppercase keep-white">
+          Not Assessed — Adjust camera visibility
+        </span>
       </div>
     );
   }
 
-  const colorClass = currentMessage.type === 'error' ? 'text-[var(--color-hud-red)] border-[var(--color-hud-red)] shadow-[0_0_40px_rgba(239,68,68,0.8)]' : 'text-[var(--color-hud-amber)] border-[var(--color-hud-amber)] shadow-[0_0_40px_rgba(245,158,11,0.8)]';
+  if (activeCue) {
+    return (
+      <div className="mx-auto mt-2 hud-panel px-5 py-2.5 border border-lime-400/50 bg-slate-950/90 text-lime-200 shadow-lg max-w-lg text-center">
+        <span className="block text-[10px] uppercase tracking-widest text-lime-400 font-bold mb-0.5">
+          Coaching Cue
+        </span>
+        <span className="font-semibold text-sm sm:text-base keep-white">{activeCue}</span>
+      </div>
+    );
+  }
+
+  if (errors.length === 0) {
+    return (
+      <div className="mx-auto mt-2 hud-panel px-4 py-1.5 border border-cyan-400/40 bg-slate-950/80 text-cyan-300">
+        <span className="font-bold tracking-wider text-xs uppercase">
+          {trackingTier === 'LIMITED_TRACKING' ? 'Limited Tracking — No major deviation' : 'Tracking Optimal'}
+        </span>
+      </div>
+    );
+  }
+
+  const info = errorMap[errors[0]] || { message: errors[0].replace(/_/g, ' '), type: 'warning' };
+  const borderColor = info.type === 'error' ? 'border-red-500/70 text-red-200' : 'border-amber-400/70 text-amber-200';
+  const dotColor = info.type === 'error' ? 'bg-red-500' : 'bg-amber-400';
 
   return (
-    <div className="absolute top-32 left-1/2 -translate-x-1/2 z-50 transition-all scale-125 md:scale-150">
-      <div key={currentMessage.id} className={`hud-panel px-8 py-4 bg-slate-950/95 border-2 ${colorClass} caption-enter flex items-center gap-4 animate-bounce`}>
-        <div className={`w-4 h-4 rounded-full ${currentMessage.type === 'error' ? 'bg-[var(--color-hud-red)] shadow-[0_0_20px_rgba(239,68,68,1)]' : 'bg-[var(--color-hud-amber)] shadow-[0_0_20px_rgba(245,158,11,1)]'} animate-pulse`}></div>
-        <span className="font-black tracking-widest text-2xl drop-shadow-lg uppercase glow-text">{currentMessage.message}</span>
-      </div>
+    <div className={`mx-auto mt-2 hud-panel px-5 py-2.5 bg-slate-950/90 border ${borderColor} shadow-xl flex items-center gap-3 max-w-lg`}>
+      <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${dotColor}`} />
+      <span className="font-bold tracking-wide text-sm sm:text-base keep-white">{info.message}</span>
     </div>
   );
 }

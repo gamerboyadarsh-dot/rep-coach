@@ -1,25 +1,57 @@
-import { AudioVisualizer } from './AudioVisualizer';
 import { useEffect, useState } from 'react';
-import type { ExerciseType, RepState, PushupState } from '../lib/exerciseRules';
+import {
+  Activity,
+  Flame,
+  Volume2,
+  VolumeX,
+  Ghost,
+  Mic,
+  MicOff,
+  Pause,
+  Play,
+  Eye,
+  EyeOff,
+  Box,
+} from 'lucide-react';
 import { FormFeedback } from './FormFeedback';
 import { sfx } from '../lib/sounds';
-import { Target, Activity, Flame, XOctagon, CheckCircle2, Volume2, VolumeX, Ghost, Mic, MicOff } from 'lucide-react';
+import { getAppSettings } from '../lib/settings';
+import { getExerciseDefinition } from '../lib/movement/exercises';
 import type { GhostData } from '../lib/ghostChallenges';
-import { motion, AnimatePresence } from 'framer-motion';
-import { pageTransition, staggerContainer, cardEntrance, tapEffect, hoverEffect } from '../lib/animations';
+import type {
+  ExerciseCueDefinition,
+  ExerciseType,
+  HoldBreakdown,
+  LandmarkConfidenceReport,
+  RepPhase,
+  TrackingQualityTier,
+} from '../lib/movement/types';
 
 interface Props {
   exercise: ExerciseType;
   repCount: number;
-  state: RepState | PushupState;
+  holdSeconds: number;
+  holdBreakdown?: HoldBreakdown;
+  phase: RepPhase;
   errors: string[];
   formScore: number;
-  poseConfidence: number;
+  confidence: LandmarkConfidenceReport | null;
+  trackingTier: TrackingQualityTier;
   streak: number;
   goal: number | null;
   power?: number;
+  activeCue?: ExerciseCueDefinition | null;
   ghostData?: GhostData | null;
-  startTime?: number;
+  elapsedSeconds: number;
+  isPaused: boolean;
+  onTogglePause: () => void;
+  showSkeleton: boolean;
+  onToggleSkeleton: () => void;
+  showArAvatar: boolean;
+  onToggleArAvatar: () => void;
+  isCalibrating: boolean;
+  unscoredMode: boolean;
+  onBeginScored: (unscored?: boolean) => void;
   voiceControlEnabled?: boolean;
   onToggleVoiceControl?: () => void;
   rhythmModeEnabled?: boolean;
@@ -27,304 +59,341 @@ interface Props {
   onEndSession: () => void;
 }
 
-export function WorkoutHUD({ exercise, repCount, state, errors, formScore, poseConfidence, streak, goal, power = 0, ghostData, startTime = 0, voiceControlEnabled = false, onToggleVoiceControl, rhythmModeEnabled = false, rhythmRating = null, onEndSession }: Props) {
+export function WorkoutHUD({
+  exercise,
+  repCount,
+  holdSeconds,
+  holdBreakdown,
+  phase,
+  errors,
+  formScore,
+  confidence,
+  trackingTier,
+  streak,
+  goal,
+  power = 0,
+  activeCue,
+  ghostData,
+  elapsedSeconds,
+  isPaused,
+  onTogglePause,
+  showSkeleton,
+  onToggleSkeleton,
+  showArAvatar,
+  onToggleArAvatar,
+  isCalibrating,
+  unscoredMode,
+  onBeginScored,
+  voiceControlEnabled = false,
+  onToggleVoiceControl,
+  rhythmModeEnabled = false,
+  rhythmRating = null,
+  onEndSession,
+}: Props) {
+  const def = getExerciseDefinition(exercise);
+  const isHold = def.trackingMode === 'hold';
+  const displayPrimary = isHold ? holdSeconds : repCount;
+
+  const [prevValue, setPrevValue] = useState(displayPrimary);
   const [flash, setFlash] = useState(false);
-  const [prevRep, setPrevRep] = useState(repCount);
-  const [prevErrorKey, setPrevErrorKey] = useState('');
   const [voiceOn, setVoiceOn] = useState(() => sfx.isVoiceEnabled());
-  
-  // Ghost state
   const [ghostRepCount, setGhostRepCount] = useState(0);
 
   useEffect(() => {
-    if (!ghostData || !startTime) return;
-    const interval = setInterval(() => {
-      const elapsed = Date.now() - startTime;
-      let completedReps = 0;
-      for (const time of ghostData.timestamps) {
-        if (elapsed >= time) completedReps++;
-        else break;
+    if (!ghostData || isPaused || isCalibrating) return;
+    const elapsedMs = elapsedSeconds * 1000;
+    let count = 0;
+    for (const ts of ghostData.timestamps) {
+      if (elapsedMs >= ts) count++;
+      else break;
+    }
+    setGhostRepCount(count);
+  }, [ghostData, elapsedSeconds, isPaused, isCalibrating]);
+
+  useEffect(() => {
+    if (isCalibrating || isPaused) return;
+    if (displayPrimary > prevValue) {
+      if (!isHold) {
+        setFlash(true);
+        sfx.playRepComplete();
+        setTimeout(() => setFlash(false), 260);
       }
-      setGhostRepCount(completedReps);
-    }, 100);
-    return () => clearInterval(interval);
-  }, [ghostData, startTime]);
+      if (voiceOn) {
+        const directTone = getAppSettings().coachPersonality === 'drill_sergeant';
+        if (goal && displayPrimary === goal) {
+          sfx.speakCue(directTone ? 'Target hit. Finish strong!' : 'Goal reached. Great work.');
+        } else if (!isHold && displayPrimary % 5 === 0) {
+          sfx.speakCue(directTone ? `${displayPrimary}! Keep pushing!` : `${displayPrimary}`);
+        } else if (isHold && displayPrimary > 0 && displayPrimary % 15 === 0) {
+          sfx.speakCue(directTone ? `${displayPrimary} seconds. Stay solid!` : `${displayPrimary} seconds`);
+        }
+      }
+      setPrevValue(displayPrimary);
+    }
+  }, [displayPrimary, prevValue, isHold, isCalibrating, isPaused, voiceOn, goal]);
 
   const toggleVoice = () => {
-    const newVal = !voiceOn;
-    setVoiceOn(newVal);
-    sfx.setVoiceEnabled(newVal);
+    const next = !voiceOn;
+    setVoiceOn(next);
+    sfx.setVoiceEnabled(next);
     sfx.playClick();
   };
 
-  useEffect(() => {
-    if (repCount > prevRep) {
-      setFlash(true);
-      sfx.playRepComplete();
-      
-      // Voice feedback every 5 reps or goal reached
-      if (voiceOn) {
-        const personality = localStorage.getItem('repCoach_personality') || 'supportive';
-        const isDrill = personality === 'drill_sergeant';
+  const progress = goal ? Math.min(100, (displayPrimary / goal) * 100) : null;
+  const confScore = confidence?.score ?? 0;
 
-        if (goal && repCount === goal) {
-          sfx.speakCue(isDrill ? "Goal reached. Don't stop now, give me more!" : "Goal reached! Great job.");
-        } else if (goal && repCount === Math.floor(goal / 2)) {
-          sfx.speakCue(isDrill ? "Only halfway! Stop slacking!" : "Halfway there!");
-        } else if (repCount % 5 === 0) {
-          sfx.speakCue(`${repCount}`);
-        }
-      }
+  const tierStyle =
+    trackingTier === 'GOOD_TRACKING'
+      ? 'text-lime-300 border-lime-400/40 bg-lime-950/60'
+      : trackingTier === 'LIMITED_TRACKING'
+      ? 'text-amber-300 border-amber-400/40 bg-amber-950/60'
+      : 'text-red-300 border-red-400/40 bg-red-950/60';
 
-      if (streak > 0 && streak % 5 === 0) {
-        setTimeout(() => sfx.playCombo(), 400);
-      }
-      setTimeout(() => setFlash(false), 300);
-      setPrevRep(repCount);
-    }
-  }, [repCount, prevRep, streak, voiceOn, goal]);
+  const tierLabel =
+    trackingTier === 'GOOD_TRACKING'
+      ? 'Good Tracking'
+      : trackingTier === 'LIMITED_TRACKING'
+      ? 'Limited Tracking'
+      : 'Not Assessed';
 
-  useEffect(() => {
-    const key = errors.slice().sort().join(',');
-    if (errors.length > 0 && key !== prevErrorKey) {
-      sfx.playError();
-      if (voiceOn) {
-        const personality = localStorage.getItem('repCoach_personality') || 'supportive';
-        // Just speak the first error so it doesn't ramble
-        const err = errors[0];
-        if (personality === 'drill_sergeant') {
-          sfx.speakCue(`Fix your form! ${err}`);
-        } else {
-          sfx.speakCue(err);
-        }
-      }
-    }
-    setPrevErrorKey(key);
-  }, [errors, prevErrorKey, voiceOn]);
-
-  const scoreColor = formScore >= 80 ? 'text-lime-400' : formScore >= 50 ? 'text-orange-400' : 'text-red-400';
-  const confidenceColor = poseConfidence >= 70 ? 'text-lime-400' : poseConfidence >= 40 ? 'text-orange-400' : 'text-red-400';
-  
-  // HUD Gamification: Neon Breathing Glow based on Form
-  const scoreGlowStyle = formScore >= 80 ? { boxShadow: '0 0 50px rgba(59,130,246,0.6)', borderColor: 'rgba(59,130,246,0.5)' }
-                       : formScore >= 50 ? { boxShadow: '0 0 50px rgba(249,115,22,0.6)', borderColor: 'rgba(249,115,22,0.5)' }
-                       : { boxShadow: '0 0 60px rgba(239,68,68,0.8)', borderColor: 'rgba(239,68,68,0.8)' };
-
-  const isCombo = streak >= 3;
-  const progress = goal ? Math.min((repCount / goal) * 100, 100) : null;
-  const hasGoodForm = errors.length === 0 && poseConfidence >= 50;
-
-  const stateProgress = (() => {
-    switch (state) {
-      case 'descending': case 'out': return '50%';
-      case 'bottom': return '100%';
-      case 'ascending': case 'in': return '75%';
-      case 'planking': return '100%';
-      case 'resting': return '0%';
-      default: return '0%';
-    }
-  })();
+  const formatTimer = (sec: number) => {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  };
 
   return (
-    <motion.div variants={pageTransition} initial="initial" animate="animate" exit="exit" className="absolute inset-0 z-50 pointer-events-none transition-all duration-300">
-      <AudioVisualizer />
+    <div className="live-workout-shell absolute inset-0 z-50 pointer-events-none flex flex-col justify-between p-3 sm:p-5">
       {/* Top Bar */}
-      <motion.div variants={staggerContainer} className="absolute top-0 left-0 right-0 p-4 md:p-6 flex flex-col md:flex-row gap-4 justify-between items-start">
-        <div className="flex gap-3 flex-wrap">
-          
-          <motion.div variants={cardEntrance} className={`flex flex-col justify-center surface-float rounded-full px-5 py-2 pointer-events-auto transition-all border shadow-lg ${isCombo ? 'shadow-[0_0_20px_rgba(249,115,22,0.3)] border-orange-500/50 scale-105' : 'border-white/5 hover:border-white/20'}`}>
-            <div className="text-meta mb-0.5">Program</div>
-            <div className="text-sm font-bold text-white tracking-wide capitalize">
-              {exercise.replaceAll('_', ' ')}
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap justify-between items-start gap-2">
+          <div className="flex flex-wrap items-center gap-2 pointer-events-auto">
+            <div className="surface-float rounded-full px-4 py-1.5 flex items-center gap-2">
+              <span className="text-xs font-bold text-white uppercase tracking-wide">{def.shortName}</span>
+              <span className="text-[11px] font-mono text-slate-300">{formatTimer(elapsedSeconds)}</span>
             </div>
-          </motion.div>
 
-          <motion.div variants={cardEntrance} className="flex items-center gap-3 surface-float rounded-full px-5 py-2 pointer-events-auto border border-white/5 hover:border-white/20 shadow-lg">
-            {hasGoodForm ? (
-              <CheckCircle2 className="w-5 h-5 text-lime-400" />
-            ) : (
-              <XOctagon className="w-5 h-5 text-red-400 animate-pulse" />
+            <div className={`rounded-full px-3.5 py-1.5 border text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5 backdrop-blur-md ${tierStyle}`}>
+              <Activity className="w-3.5 h-3.5" />
+              {tierLabel} ({confScore}%)
+            </div>
+
+            {unscoredMode && (
+              <span className="rounded-full px-3 py-1 bg-slate-900/80 border border-white/20 text-[10px] uppercase font-bold text-slate-200">
+                Unscored Mode
+              </span>
             )}
-            <div className="flex flex-col">
-              <div className="text-meta mb-0.5">Form</div>
-              <div className={`text-sm font-bold tracking-wide ${hasGoodForm ? 'text-lime-400' : 'text-red-400'}`}>
-                {hasGoodForm ? 'Optimal' : 'Check Form'}
+
+            {streak > 1 && !isHold && (
+              <div className="surface-float rounded-full px-3.5 py-1.5 border border-orange-500/40 flex items-center gap-1.5 text-orange-300 text-xs font-bold">
+                <Flame className="w-3.5 h-3.5" /> {streak}x Streak
               </div>
-            </div>
-          </motion.div>
-
-          <AnimatePresence>
-            {streak > 1 && (
-              <motion.div 
-                initial={{ y: 20, scale: 0.9, opacity: 0 }}
-                animate={{ y: 0, scale: 1, opacity: 1, transition: { type: "spring", stiffness: 400, damping: 25 } as any }}
-                exit={{ scale: 0.9, y: -20, opacity: 0, transition: { type: "spring", stiffness: 400, damping: 25 } as any }}
-                className="flex items-center gap-2 surface-float border border-orange-500/50 rounded-full px-5 py-2 pointer-events-auto shadow-[0_0_15px_rgba(249,115,22,0.2)]">
-              <Flame className="w-5 h-5 text-orange-400 animate-pulse" />
-              <div className="flex flex-col">
-                <div className="text-meta text-orange-400/80 mb-0.5">Combo</div>
-                <div className="text-sm font-bold text-orange-400 tracking-wide">{streak}x Multiplier</div>
-              </div>
-            </motion.div>
-          )}
-          </AnimatePresence>
-        </div>
-
-        <motion.div variants={staggerContainer} className="flex gap-2">
-          {onToggleVoiceControl && (
-            <button
-              onClick={() => { sfx.playClick(); onToggleVoiceControl(); }}
-              className={`backdrop-blur-md border rounded-full px-4 py-2 transition-all pointer-events-auto shadow-lg self-end md:self-auto active:scale-95 flex items-center justify-center ${
-                voiceControlEnabled ? 'surface-float border-lime-500/50 text-lime-400' : 'surface-raised border-white/5 text-slate-400 hover:text-white hover:border-white/20'
-              }`}
-            >
-              {voiceControlEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4 opacity-50" />}
-            </button>
-          )}
-
-          <motion.button
-            variants={cardEntrance}
-            whileHover={hoverEffect}
-            whileTap={tapEffect}
-            onClick={toggleVoice}
-            className="surface-float border border-white/5 hover:border-white/20 rounded-full px-4 py-2 transition-all pointer-events-auto flex items-center justify-center text-slate-400 hover:text-white shadow-lg"
-          >
-            {voiceOn ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4 opacity-50" />}
-          </motion.button>
-          
-          <motion.button
-            variants={cardEntrance}
-            whileHover={hoverEffect}
-            whileTap={tapEffect}
-            onClick={() => { sfx.playClick(); onEndSession(); }}
-            className="surface-float border border-red-500/30 text-red-400 hover:bg-red-500/20 hover:text-red-300 rounded-full px-6 py-2 transition-all pointer-events-auto font-bold tracking-widest cursor-pointer flex flex-col items-center justify-center shadow-lg"
-          >
-            <span className="uppercase text-xs md:text-sm">End Session</span>
-            {voiceControlEnabled && <span className="text-[9px] md:text-[10px] opacity-70 mt-0.5">🎤 Say "Finish"</span>}
-          </motion.button>
-        </motion.div>
-      </motion.div>
-
-      <div className="absolute top-28 left-4 right-4 flex justify-between items-start pointer-events-none">
-       {/* Exploding Power Metric (If very explosive) */}
-      {power > 120 && (
-        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 animate-ping opacity-0 text-orange-500 font-black text-6xl italic drop-shadow-[0_0_25px_rgba(249,115,22,1)] pointer-events-none z-50">
-          EXPLOSIVE 🔥
-        </div>
-      )}
-
-      {/* Rhythm Game Hit Rating */}
-      {rhythmModeEnabled && rhythmRating && (
-        <div className={`absolute top-1/3 left-1/2 -translate-x-1/2 -translate-y-1/2 animate-bounce font-black text-6xl italic drop-shadow-[0_0_25px_rgba(168,85,247,1)] pointer-events-none z-50 ${
-          rhythmRating === 'PERFECT' ? 'text-purple-400' :
-          rhythmRating === 'GOOD' ? 'text-lime-400' : 'text-red-500'
-        }`}>
-          {rhythmRating}!
-        </div>
-      )}
-
-      {/* Rhythm Beat Indicator */}
-      {rhythmModeEnabled && (
-        <div className="absolute left-6 top-1/2 -translate-y-1/2 w-12 h-64 bg-slate-900/50 rounded-full border border-purple-500/30 overflow-hidden flex flex-col justify-end pointer-events-none">
-          <div className="w-full h-8 bg-purple-500/20 border-y border-purple-400/50 absolute bottom-8 z-10 flex items-center justify-center">
-            <div className="text-[8px] font-bold text-purple-300 uppercase tracking-widest">Beat</div>
+            )}
           </div>
-          <div className="w-full bg-gradient-to-t from-purple-500/80 to-transparent animate-pulse" style={{ height: '100%', animationDuration: '0.5s', animationIterationCount: 'infinite', animationTimingFunction: 'linear' }}></div>
-        </div>
-      )}
 
-      {/* Top HUD Area */}
-        <FormFeedback errors={errors} />
+          <div className="flex flex-wrap items-center gap-2 pointer-events-auto">
+            <button
+              onClick={onToggleSkeleton}
+              aria-label={showSkeleton ? 'Hide skeleton overlay' : 'Show skeleton overlay'}
+              title="Toggle skeleton overlay"
+              className={`surface-float rounded-full p-2.5 border ${showSkeleton ? 'border-lime-400/50 text-lime-300' : 'border-white/10 text-slate-300'}`}
+            >
+              {showSkeleton ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
+            </button>
+            <button
+              onClick={onToggleArAvatar}
+              aria-label={showArAvatar ? 'Hide 3D avatar' : 'Show 3D avatar'}
+              title="Toggle optional 3D skeleton avatar"
+              className={`surface-float rounded-full p-2.5 border ${showArAvatar ? 'border-sky-400/50 text-sky-300' : 'border-white/10 text-slate-300'}`}
+            >
+              <Box className="w-4 h-4" />
+            </button>
+            {onToggleVoiceControl && (
+              <button
+                onClick={onToggleVoiceControl}
+                aria-label="Toggle voice commands"
+                className={`surface-float rounded-full p-2.5 border ${voiceControlEnabled ? 'border-lime-400/50 text-lime-300' : 'border-white/10 text-slate-300'}`}
+              >
+                {voiceControlEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+              </button>
+            )}
+            <button
+              onClick={toggleVoice}
+              aria-label={voiceOn ? 'Mute spoken coaching' : 'Enable spoken coaching'}
+              className="surface-float rounded-full p-2.5 border border-white/10 text-slate-200 hover:text-white"
+            >
+              {voiceOn ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4 opacity-60" />}
+            </button>
+            {!isCalibrating && (
+              <button
+                onClick={onTogglePause}
+                aria-label={isPaused ? 'Resume workout' : 'Pause workout'}
+                className="surface-float rounded-full px-4 py-2 border border-white/15 text-xs font-bold text-white flex items-center gap-1.5"
+              >
+                {isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                {isPaused ? 'Resume' : 'Pause'}
+              </button>
+            )}
+            <button
+              onClick={() => { sfx.playClick(); onEndSession(); }}
+              className="rounded-full px-4 py-2 bg-red-600/90 hover:bg-red-500 text-white text-xs font-bold uppercase tracking-wider shadow-lg"
+            >
+              End
+            </button>
+          </div>
+        </div>
+
+        {/* Live Feedback / Cue Strip */}
+        {!isCalibrating && !isPaused && (
+          <FormFeedback
+            errors={errors}
+            trackingTier={trackingTier}
+            activeCue={activeCue?.shortCue}
+          />
+        )}
+
+        {rhythmModeEnabled && rhythmRating && !isCalibrating && (
+          <div className="mx-auto mt-1 text-2xl font-black tracking-widest text-lime-300 drop-shadow-lg">
+            {rhythmRating}!
+          </div>
+        )}
       </div>
 
-      {/* Bottom Panels */}
-      <motion.div variants={staggerContainer} className="absolute bottom-6 left-4 right-4 md:bottom-10 md:left-10 md:right-10 flex justify-between items-end pointer-events-none">
-        
-        {/* Rep Counter with Dynamic Neon Glow */}
-        <motion.div 
-          variants={cardEntrance} 
-          className={`surface-float p-8 rounded-3xl min-w-[160px] md:min-w-[260px] flex flex-col items-center pointer-events-auto relative overflow-hidden group transition-all duration-300 ${formScore < 50 ? 'animate-pulse' : ''}`}
-          style={scoreGlowStyle}
-        >
-          {/* Subtle Glow */}
-          <div className="absolute top-0 left-0 w-full h-full bg-lime-500/5 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none"></div>
+      {/* Camera Readiness Calibration Overlay */}
+      {isCalibrating && (
+        <div className="mx-auto my-auto max-w-md w-full surface-float p-6 rounded-2xl border border-white/15 pointer-events-auto text-center space-y-4">
+          <div className="text-xs font-bold uppercase tracking-widest text-lime-400">
+            Camera Readiness Check
+          </div>
+          <h2 className="text-xl font-bold text-white">{def.name}</h2>
+          <p className="text-xs text-slate-300 leading-relaxed">{def.viewInstructions}</p>
 
-          <div className="flex items-center justify-center gap-2 mb-4 w-full">
-            <Target className="w-4 h-4 text-lime-500" />
-            <span className="text-meta">
-              {exercise === 'plank' ? 'Hold Time (s)' : 'Rep Count'}
-            </span>
+          <div className="grid grid-cols-3 gap-2 text-center">
+            <div className="p-2.5 rounded-xl bg-black/35 border border-white/10">
+              <div className="text-[10px] text-slate-400 uppercase">Coverage</div>
+              <div className="text-lg font-bold text-white">{confidence?.bodyCoveragePct ?? 0}%</div>
+            </div>
+            <div className="p-2.5 rounded-xl bg-black/35 border border-white/10">
+              <div className="text-[10px] text-slate-400 uppercase">Confidence</div>
+              <div className="text-lg font-bold text-white">{confScore}%</div>
+            </div>
+            <div className="p-2.5 rounded-xl bg-black/35 border border-white/10">
+              <div className="text-[10px] text-slate-400 uppercase">View</div>
+              <div className="text-lg font-bold text-white capitalize">{confidence?.cameraViewEstimate ?? '—'}</div>
+            </div>
           </div>
 
-          <div className="flex items-baseline justify-center gap-2 w-full relative z-10">
-            <motion.div
-                initial={{ y: 20, scale: 0.9, opacity: 0 }}
-                animate={{ y: 0, scale: 1, opacity: 1, transition: { type: "spring", stiffness: 400, damping: 25 } as any }}
-                exit={{ scale: 0.9, y: -20, opacity: 0, transition: { type: "spring", stiffness: 400, damping: 25 } as any }}
-                className={`text-7xl md:text-[8rem] font-black tracking-tighter transition-all duration-200 ${flash ? 'text-white scale-110 drop-shadow-[0_0_30px_rgba(59,130,246,1)]' : 'text-hero-gradient'}`} style={{ lineHeight: '1' }}>
-              {repCount}
-            </motion.div>
+          {confidence && confidence.guidance.length > 0 && (
+            <ul className="text-left text-xs text-amber-200 bg-amber-950/50 border border-amber-400/30 rounded-xl p-3 space-y-1 list-disc list-inside">
+              {confidence.guidance.map((g, i) => (
+                <li key={i}>{g}</li>
+              ))}
+            </ul>
+          )}
+
+          <div className="flex flex-col gap-2">
+            <button
+              onClick={() => onBeginScored(false)}
+              disabled={!confidence?.readyToScore}
+              className="w-full py-3 rounded-xl font-bold text-sm bg-lime-500 hover:bg-lime-400 disabled:bg-slate-700 disabled:text-slate-400 text-slate-950 transition-colors"
+            >
+              {confidence?.readyToScore ? 'Ready — Start Scored Session' : 'Waiting for Clear Tracking…'}
+            </button>
+            <button
+              onClick={() => onBeginScored(true)}
+              className="w-full py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white border border-white/15 hover:bg-white/5"
+            >
+              Start Unscored Practice Anyway
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Paused Overlay */}
+      {isPaused && !isCalibrating && (
+        <div className="mx-auto my-auto surface-float px-8 py-6 rounded-2xl border border-white/15 text-center pointer-events-auto">
+          <div className="text-xl font-bold text-white mb-2">Session Paused</div>
+          <p className="text-xs text-slate-300 mb-4">Pause time is tracked separately from active workout duration.</p>
+          <button
+            onClick={onTogglePause}
+            className="px-6 py-2.5 rounded-xl bg-lime-500 hover:bg-lime-400 text-slate-950 font-bold text-sm"
+          >
+            Resume Session
+          </button>
+        </div>
+      )}
+
+      {/* Bottom Telemetry Strip */}
+      <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-end gap-3">
+        {/* Counter Card */}
+        <div className="surface-float p-4 sm:p-5 rounded-2xl min-w-[165px] sm:min-w-[215px] pointer-events-auto">
+          <div className="text-[10px] uppercase tracking-widest text-slate-300 font-bold mb-1">
+            {isHold ? 'Plank Hold Duration' : 'Repetitions'}
+          </div>
+          <div className="flex items-baseline gap-2">
+            <span className={`text-5xl sm:text-6xl font-black tracking-tight transition-transform ${flash ? 'scale-110 text-lime-300' : 'text-white'}`}>
+              {isHold ? `${displayPrimary}s` : displayPrimary}
+            </span>
             {goal && (
-              <div className="text-3xl font-bold text-slate-500 ml-2">
-                / {goal}
-              </div>
+              <span className="text-xl font-bold text-slate-400">/ {isHold ? `${goal}s` : goal}</span>
             )}
           </div>
-
-          {goal && (
-            <div className="w-full mt-8 flex flex-col gap-3 relative z-10">
-              <div className="w-full bg-slate-900/80 rounded-full h-2.5 overflow-hidden relative border border-white/5 shadow-inner">
-                <div className="absolute inset-y-0 left-0 bg-gradient-to-r from-lime-500 to-lime-400 transition-all duration-500 ease-[0.22,1,0.36,1] rounded-full shadow-[0_0_15px_rgba(132,204,22,0.6)]" style={{ width: `${progress}%` }}></div>
+          {progress !== null && (
+            <div className="mt-2.5 space-y-1.5">
+              <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden">
+                <div className="h-full bg-lime-400 transition-all duration-300" style={{ width: `${progress}%` }} />
               </div>
               {ghostData && (
-                <div className="w-full bg-slate-900/80 rounded-full h-2.5 overflow-hidden relative flex items-center border border-white/5 shadow-inner mt-1">
-                  <div className="absolute inset-y-0 left-0 bg-gradient-to-r from-purple-600 to-purple-400 transition-all duration-500 ease-[0.22,1,0.36,1] rounded-full shadow-[0_0_15px_rgba(168,85,247,0.6)]" style={{ width: `${Math.min(100, (ghostRepCount / ghostData.goal) * 100)}%` }}></div>
-                  <Ghost className="w-4 h-4 text-purple-300 absolute -mt-[18px]" style={{ left: `calc(${Math.min(100, (ghostRepCount / ghostData.goal) * 100)}% - 8px)` }} />
+                <div className="w-full h-2 rounded-full bg-white/10 relative overflow-hidden">
+                  <div
+                    className="h-full bg-purple-400 transition-all duration-300"
+                    style={{ width: `${Math.min(100, (ghostRepCount / ghostData.goal) * 100)}%` }}
+                  />
+                  <Ghost className="w-3 h-3 text-purple-200 absolute -top-0.5 right-1" />
                 </div>
               )}
             </div>
           )}
-        </motion.div>
+        </div>
 
-        {/* Live Metrics */}
-        <motion.div variants={cardEntrance} className="surface-float p-6 md:p-8 rounded-3xl min-w-[180px] md:min-w-[320px] flex flex-col gap-8 pointer-events-auto shadow-2xl border border-white/10">
-          
-          <div className="flex justify-between items-end w-full gap-4">
-            <div className="flex flex-col">
-              <span className="text-meta mb-1">Form Score</span>
-              <span className={`text-3xl md:text-5xl font-black tabular-nums tracking-tight ${scoreColor}`}>{formScore}%</span>
+        {/* Metrics Card */}
+        <div className="surface-float p-4 sm:p-5 rounded-2xl flex-1 sm:flex-none sm:min-w-[300px] pointer-events-auto">
+          <div className="flex justify-between gap-4">
+            <div>
+              <div className="text-[10px] uppercase tracking-widest text-slate-300 font-bold">
+                {unscoredMode ? 'Mode' : 'Assessed Quality'}
+              </div>
+              <div className="text-2xl sm:text-3xl font-black text-lime-300">
+                {unscoredMode ? 'Free' : `${formScore}%`}
+              </div>
             </div>
-            {exercise !== 'plank' && (
-              <div className="flex flex-col items-center">
-                <span className="text-meta mb-1 flex items-center gap-1 text-orange-400">
-                  <Flame className="w-3 h-3" /> Power
-                </span>
-                <span className={`text-xl md:text-3xl font-black tabular-nums tracking-tight text-orange-400`}>{power} <span className="text-sm">W</span></span>
+            {isHold && holdBreakdown ? (
+              <div className="text-right">
+                <div className="text-[10px] uppercase tracking-widest text-slate-300 font-bold">Aligned / Dev</div>
+                <div className="text-lg font-bold text-white">
+                  {Math.round(holdBreakdown.acceptableAlignmentMs / 1000)}s / {Math.round(holdBreakdown.deviationMs / 1000)}s
+                </div>
+              </div>
+            ) : (
+              <div className="text-right">
+                <div className="text-[10px] uppercase tracking-widest text-slate-300 font-bold">Phase</div>
+                <div className="text-lg font-bold text-sky-300 uppercase">{phase}</div>
               </div>
             )}
-            <div className="flex flex-col items-end">
-              <span className="text-meta mb-1 flex items-center gap-1">
-                <Activity className="w-3 h-3" /> Confidence
-              </span>
-              <span className={`text-xl md:text-3xl font-black tabular-nums tracking-tight ${confidenceColor}`}>{poseConfidence}%</span>
-            </div>
+            {!isHold && power > 0 && (
+              <div className="text-right hidden sm:block">
+                <div className="text-[10px] uppercase tracking-widest text-slate-300 font-bold">Tempo Score</div>
+                <div className="text-2xl font-black text-orange-300">{power}</div>
+              </div>
+            )}
           </div>
-
-          <div className="w-full">
-            <div className="flex justify-between items-center mb-3">
-              <span className="text-meta">Stage</span>
-              <span className="text-sm font-bold text-lime-400 tracking-wide uppercase">{state}</span>
+          {confidence?.guidance && confidence.guidance.length > 0 && !isCalibrating && (
+            <div className="mt-2 pt-2 border-t border-white/10 text-[11px] text-amber-200 truncate">
+              {confidence.guidance[0]}
             </div>
-            <div className="w-full bg-slate-900/80 rounded-full h-2 overflow-hidden border border-white/5 shadow-inner">
-              <div
-                className="h-full bg-gradient-to-r from-lime-500 to-lime-400 transition-all duration-300 ease-[0.22,1,0.36,1] rounded-full"
-                style={{ width: stateProgress }}
-              ></div>
-            </div>
-          </div>
-
-        </motion.div>
-      </motion.div>
-    </motion.div>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }

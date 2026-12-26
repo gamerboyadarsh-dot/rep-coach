@@ -14,9 +14,10 @@ interface MuscleRegion {
 
 interface HeatmapProps {
   history: WorkoutSession[];
+  previewExercise?: string;
 }
 
-function computeEngagement(history: WorkoutSession[]): Record<string, number> {
+function computeEngagement(history: WorkoutSession[], previewExercise?: string): Record<string, number> {
   const counts: Record<string, number> = {
     quads: 0, hamstrings: 0, glutes: 0, calves: 0,
     chest: 0, shoulders: 0, triceps: 0, biceps: 0,
@@ -24,12 +25,21 @@ function computeEngagement(history: WorkoutSession[]): Record<string, number> {
   };
 
   const exerciseWeights: Record<string, Record<string, number>> = {
-    squat:        { quads: 1.0, glutes: 0.9, hamstrings: 0.7, core: 0.6, calves: 0.4 },
-    pushup:       { chest: 1.0, triceps: 0.9, shoulders: 0.8, core: 0.7, lats: 0.4 },
-    jumping_jack: { calves: 0.9, cardio: 1.0, shoulders: 0.7, quads: 0.5, core: 0.4 },
-    plank:        { core: 1.0, shoulders: 0.8, traps: 0.6, glutes: 0.5 },
+    squat:          { quads: 1.0, glutes: 0.9, hamstrings: 0.7, core: 0.6, calves: 0.4 },
+    pushup:         { chest: 1.0, triceps: 0.9, shoulders: 0.8, core: 0.7, lats: 0.4 },
+    lunge:          { quads: 1.0, glutes: 0.95, hamstrings: 0.75, calves: 0.45, core: 0.5 },
+    bicep_curl:     { biceps: 1.0, shoulders: 0.25 },
+    shoulder_press: { shoulders: 1.0, triceps: 0.85, traps: 0.6, core: 0.4 },
+    jumping_jack:   { calves: 0.9, cardio: 1.0, shoulders: 0.7, quads: 0.5, core: 0.4 },
+    plank:          { core: 1.0, shoulders: 0.8, traps: 0.6, glutes: 0.5 },
   };
 
+  if (previewExercise && exerciseWeights[previewExercise]) {
+    for (const [muscle, weight] of Object.entries(exerciseWeights[previewExercise])) {
+      counts[muscle] = Math.min(1, weight * 0.9);
+    }
+    return counts;
+  }
 
   for (const session of history) {
     const weights = exerciseWeights[session.exercise] ?? {};
@@ -195,7 +205,7 @@ function TooltipOverlay({ muscle, engagement }: { muscle: string; engagement: nu
 
   return (
     <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 pointer-events-none">
-      <div className="bg-slate-900/90 backdrop-blur-sm border border-white/10 rounded-2l px-5 py-3 shadow-22l text-center min-w-[160px]">
+      <div className="bg-slate-900/90 backdrop-blur-sm border border-white/10 rounded-2xl px-5 py-3 shadow-2xl text-center min-w-[160px]">
         <div className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-1">{muscle}</div>
         <div className={`text-2xl font-black tabular-nums ${color}`}>{pct}%</div>
         <div className="text-xs text-slate-400 mt-0.5">{label}</div>
@@ -244,12 +254,12 @@ function FallbackHeatmap({ engagement }: { engagement: Record<string, number> })
 }
 
 
-export default function Heatmap3D({ history }: HeatmapProps) {
+export default function Heatmap3D({ history, previewExercise }: HeatmapProps) {
   const [tooltip, setTooltip] = useState<{ name: string; engagement: number } | null>(null);
   const [isInteracting, setIsInteracting] = useState(false);
   const [webglSupported, setWebglSupported] = useState(true);
 
-  const engagement = useMemo(() => computeEngagement(history ?? []), [history]);
+  const engagement = useMemo(() => computeEngagement(history ?? [], previewExercise), [history, previewExercise]);
 
   useEffect(() => {
     try {

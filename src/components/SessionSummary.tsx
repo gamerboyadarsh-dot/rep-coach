@@ -1,14 +1,35 @@
 import { useEffect, useState, useRef } from 'react';
-import type { RepResult } from '../lib/exerciseRules';
-import { sfx } from '../lib/sounds';
+import {
+  Trophy,
+  Activity,
+  Medal,
+  ArrowRight,
+  CheckCircle2,
+  XOctagon,
+  Timer,
+  Flame,
+  Share2,
+  Download,
+  Search,
+  Sparkles,
+  HelpCircle,
+} from 'lucide-react';
 import confetti from 'canvas-confetti';
-import { processWorkout, type Badge } from '../lib/achievements';
-import { motion } from 'framer-motion';
-import { Trophy, Activity, Medal, ArrowRight, CheckCircle2, XOctagon, Timer, Flame, Share2 } from 'lucide-react';
+import { sfx } from '../lib/sounds';
+import {
+  loadMovementProfiles,
+  persistMovementProfile,
+  saveDetailedSession,
+  updateSessionNotes,
+  type Badge,
+} from '../lib/achievements';
+import { getAppSettings } from '../lib/settings';
+import { buildMovementBaseline } from '../lib/movement/passport';
+import { generateExportableMovementReport } from '../lib/movement/analytics';
 import { saveGhostChallenge } from '../lib/ghostChallenges';
-import { ScrambleNumber } from './ScrambleNumber';
+import type { RepForensicRecord, WorkoutSessionRecord } from '../lib/movement/types';
 import { PRCelebration } from './PRCelebration';
-import { CountUpNumber } from './CountUpNumber';
+import { RepForensicsModal } from './RepForensicsModal';
 
 function formatDuration(sec: number) {
   const m = Math.floor(sec / 60);
@@ -20,12 +41,11 @@ interface Props {
   userId: string;
   isGuest: boolean;
   username: string;
-  results: RepResult[];
-  exercise: string;
-  durationSeconds: number;
+  session: WorkoutSessionRecord;
   bestRepFrames?: string[];
   repTimestamps?: number[];
   onRestart: () => void;
+  onOpenAnalytics: () => void;
 }
 
 function HighlightReplay({ frames }: { frames: string[] }) {
@@ -33,339 +53,319 @@ function HighlightReplay({ frames }: { frames: string[] }) {
 
   useEffect(() => {
     if (!frames || frames.length === 0) return;
-    const interval = setInterval(() => {
+    const interval = window.setInterval(() => {
       setFrameIndex(i => (i + 1) % frames.length);
-    }, 125); // ~8fps to match capture rate
-    return () => clearInterval(interval);
+    }, 130);
+    return () => window.clearInterval(interval);
   }, [frames]);
 
   if (!frames || frames.length === 0) return null;
 
   return (
-    <div className="bg-slate-900 border border-slate-700 rounded-2xl p-4 text-center mb-10 overflow-hidden shadow-2xl relative">
-      <div className="absolute top-6 left-6 z-10 bg-red-500 text-white px-2 py-0.5 rounded text-xs font-black tracking-widest animate-pulse flex items-center gap-1">
-        <div className="w-2 h-2 rounded-full bg-white"></div> REPLAY
-      </div>
-      <h3 className="text-sm uppercase tracking-widest text-slate-400 font-bold mb-4">Instant Highlight: Best Rep</h3>
-      <div className="relative w-full max-w-sm mx-auto aspect-[3/4] rounded-xl overflow-hidden border-2 border-slate-700 shadow-inner">
-        <img src={frames[frameIndex]} className="w-full h-full object-cover" alt="Replay Frame" />
+    <div className="surface-raised p-4 text-center mb-8">
+      <div className="text-meta mb-2">Optional Local Replay — Best Rep (Never Uploaded)</div>
+      <div className="relative w-full max-w-md mx-auto aspect-video rounded-xl overflow-hidden border border-white/10 bg-black">
+        <img src={frames[frameIndex]} className="w-full h-full object-contain" alt="Local replay frame" />
       </div>
     </div>
   );
 }
 
-export function SessionSummary({ userId, isGuest, username, results, exercise, durationSeconds, bestRepFrames, repTimestamps, onRestart }: Props) {
+export function SessionSummary({
+  userId,
+  isGuest,
+  username,
+  session,
+  bestRepFrames,
+  repTimestamps,
+  onRestart,
+  onOpenAnalytics,
+}: Props) {
   const [unlockedBadges, setUnlockedBadges] = useState<Badge[]>([]);
-  const [sessionCalories, setSessionCalories] = useState<number>(0);
+  const [sessionCalories, setSessionCalories] = useState<number>(session.calories);
   const [isNewPR, setIsNewPR] = useState(false);
   const [copied, setCopied] = useState(false);
   const [isSharing, setIsSharing] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  
-  const personality = localStorage.getItem('repCoach_personality') || 'supportive';
-  
-  const totalReps = results.length;
-  const goodReps = results.filter(r => r.goodForm).length;
-  const formScore = totalReps === 0 ? 0 : Math.round((goodReps / totalReps) * 100);
+  const [inspectedRep, setInspectedRep] = useState<RepForensicRecord | null>(null);
+  const [baselineUpdated, setBaselineUpdated] = useState(false);
+  const [notes, setNotes] = useState(session.notes || '');
+  const [notesSaved, setNotesSaved] = useState(false);
+  const directTone = getAppSettings().coachPersonality === 'drill_sergeant';
 
   const hasProcessed = useRef(false);
+  const isHold = session.trackingMode === 'hold';
 
   useEffect(() => {
     if (hasProcessed.current) return;
     hasProcessed.current = true;
     sfx.playCombo();
-    
-    if (totalReps > 0) {
-      async function handleWorkout() {
+
+    if (session.reps === 0) return;
+
+    (async () => {
+      const result = await saveDetailedSession(userId, isGuest, session);
+      setUnlockedBadges(result.badges);
+      setSessionCalories(result.calories);
+      setIsNewPR(result.isNewPR);
+
+      if (!result.cloudSynced && result.cloudError) {
+        setSaveError(
+          result.cloudError === 'permission-denied'
+            ? 'Session saved locally, but Firestore denied cloud sync. Deploy firestore.rules in Firebase Console.'
+            : `Session saved locally, but cloud sync failed (${result.cloudError}).`
+        );
+      }
+
+      // Automatically update Movement Passport baseline when enough confident reps exist
+      if (!isHold && session.repRecords.filter(r => r.trackingTier !== 'NOT_ASSESSED').length >= 3) {
         try {
-          const result = await processWorkout(userId, isGuest, totalReps, formScore, exercise, durationSeconds);
-          setUnlockedBadges(result.badges);
-          setSessionCalories(result.calories);
-          setIsNewPR(result.isNewPR);
-
-          if (result.badges.length > 0 || formScore >= 80 || result.isNewPR) {
-            // Hyper-Realistic Ember Explosion
-            const duration = 2500;
-            const end = Date.now() + duration;
-            
-            const frame = () => {
-              confetti({
-                particleCount: 5,
-                angle: 60,
-                spread: 55,
-                origin: { x: 0, y: 0.8 },
-                colors: ['#f97316', '#ef4444', '#eab308'],
-                zIndex: 2000
-              });
-              confetti({
-                particleCount: 5,
-                angle: 120,
-                spread: 55,
-                origin: { x: 1, y: 0.8 },
-                colors: ['#f97316', '#ef4444', '#eab308'],
-                zIndex: 2000
-              });
-              
-              if (Date.now() < end) {
-                requestAnimationFrame(frame);
-              }
-            };
-            frame();
-            
-            if (navigator.vibrate) {
-              navigator.vibrate([200, 100, 200]);
-            }
+          const profiles = await loadMovementProfiles(userId, isGuest);
+          const existing = profiles.find(p => p.exercise === session.exercise) || null;
+          const next = buildMovementBaseline(
+            session.exercise,
+            session.repRecords,
+            session.cameraView || 'front',
+            session.aspectRatio || 16 / 9,
+            existing
+          );
+          if (next) {
+            await persistMovementProfile(userId, isGuest, next);
+            setBaselineUpdated(true);
           }
-        } catch (err: unknown) {
-          const e = err as { code?: string; message?: string };
-          console.error('Failed to process workout stats:', err);
-          // Show a user-facing error if it's a permission/auth error
-          if (e?.code === 'permission-denied') {
-            setSaveError('Firestore permission denied. Check your Firestore security rules in the Firebase Console — make sure authenticated users can write to /users/{uid}.');
-          } else if (e?.code) {
-            setSaveError(`Workout saved locally but cloud sync failed (${e.code}). Your data is still safe on this device.`);
-          } else {
-            setSaveError('Workout saved locally but cloud sync failed. Your data is still safe on this device.');
-          }
+        } catch {
+          // non-fatal
         }
       }
-      handleWorkout();
-    }
-  }, [totalReps, formScore, userId, isGuest, exercise, durationSeconds]);
 
-  const scoreColor = formScore >= 80 ? 'text-lime-400' : formScore >= 50 ? 'text-orange-400' : 'text-red-400';
-
-  let aiMessage = "";
-  let specificTip = "";
-  
-  if (totalReps === 0) {
-    if (personality === 'drill_sergeant') {
-      aiMessage = exercise === 'plank' 
-        ? "Zero seconds? Drop down and give me a real hold right now!"
-        : "Zero reps?! Did you even try? Get back up and do it again!";
-    } else {
-      aiMessage = exercise === 'plank' 
-        ? "Zero seconds recorded. Make sure you're fully aligned with the camera next time."
-        : "Zero reps recorded. Make sure your whole body is visible in the frame!";
-    }
-  } else {
-    // Analyze errors to provide specific tips
-    const errorCounts: Record<string, number> = {};
-    results.forEach(r => {
-      r.errors.forEach(e => {
-        errorCounts[e] = (errorCounts[e] || 0) + 1;
-      });
-    });
-    
-    let mostFrequentError = "";
-    let maxErrorCount = 0;
-    Object.entries(errorCounts).forEach(([err, count]) => {
-      if (count > maxErrorCount) {
-        maxErrorCount = count;
-        mostFrequentError = err;
+      if (result.badges.length > 0 || result.isNewPR || session.formScore >= 85) {
+        confetti({
+          particleCount: 65,
+          spread: 65,
+          origin: { y: 0.7 },
+          colors: ['#84cc16', '#22d3ee', '#eab308'],
+        });
       }
-    });
-
-    if (formScore >= 90) {
-      if (personality === 'drill_sergeant') {
-        aiMessage = `Acceptable execution. ${sessionCalories} calories in ${formatDuration(durationSeconds)}. Form was ${formScore}%.`;
-        if (isNewPR) aiMessage += ` A new PR. Don't let it go to your head.`;
-        else aiMessage += ` Do better next time.`;
-        if (mostFrequentError) specificTip = `Still saw "${mostFrequentError}". Fix it or I'll make you do burpees.`;
-      } else {
-        aiMessage = `Outstanding execution. You burned ${sessionCalories} calories over ${formatDuration(durationSeconds)} with a stellar ${formScore}% form score`;
-        if (isNewPR) aiMessage += `, and you even hit a new personal best!`;
-        else aiMessage += `. Keep pushing the limits.`;
-        if (mostFrequentError) specificTip = `Near perfect. Just a slight note: try to minimize "${mostFrequentError}" on fatigue reps.`;
-      }
-    } else if (formScore >= 60) {
-      if (personality === 'drill_sergeant') {
-        aiMessage = `Sloppy! ${formScore}% form is a joke. You burned ${sessionCalories} calories but you're leaving gains on the table.`;
-        if (isNewPR) aiMessage += ` New PR? Doesn't count if it's garbage form.`;
-      } else {
-        aiMessage = `Solid effort, burning ${sessionCalories} calories in ${formatDuration(durationSeconds)} with ${formScore}% form.`;
-        if (isNewPR) aiMessage += ` You pushed hard enough to set a new personal record, but form started slipping.`;
-        else aiMessage += ` Focus on quality over quantity next time.`;
-      }
-
-      if (mostFrequentError) {
-        if (mostFrequentError.toLowerCase().includes('depth')) {
-          specificTip = personality === 'drill_sergeant' ? "SQUAT DEEPER. You call that parallel?" : "You're consistently missing depth. Drop the weight or stretch your hips.";
-        } else if (mostFrequentError.toLowerCase().includes('knee')) {
-          specificTip = personality === 'drill_sergeant' ? "KNEES OUT. Stop letting them cave in!" : "Your knees are unstable. Actively drive them outwards.";
-        } else if (mostFrequentError.toLowerCase().includes('back') || mostFrequentError.toLowerCase().includes('chest')) {
-          specificTip = personality === 'drill_sergeant' ? "CHEST UP. Stop looking at the floor!" : "Keep your chest up and core braced.";
-        } else if (mostFrequentError.toLowerCase().includes('flared')) {
-          specificTip = personality === 'drill_sergeant' ? "TUCK YOUR ELBOWS. You're going to destroy your rotator cuffs!" : "Tuck your elbows to 45 degrees to protect your shoulders.";
-        } else {
-          specificTip = `Main issue: ${mostFrequentError.replace(/_/g, ' ')}. Focus on this cue next time.`;
-        }
-      }
-    } else {
-      if (personality === 'drill_sergeant') {
-        aiMessage = `ABSOLUTE FAILURE. ${formScore}% form. Strip the weight and start from zero.`;
-      } else {
-        aiMessage = `Critical form failure detected (${formScore}%). We need to regress and focus purely on mechanics.`;
-      }
-      if (mostFrequentError) {
-        specificTip = `Your primary failure point is: ${mostFrequentError.replace(/_/g, ' ')}. Regress the movement until this is corrected.`;
-      }
-    }
-  }
+    })();
+  }, [userId, isGuest, session, isHold]);
 
   const handleShare = async () => {
     if (isSharing) return;
     sfx.playClick();
     setIsSharing(true);
 
-    let challengeUrl = 'https://rep-coach-two.vercel.app';
-
-    if (repTimestamps && repTimestamps.length > 0) {
+    let challengeUrl = window.location.origin;
+    if (!isGuest && repTimestamps && repTimestamps.length > 0) {
       const ghostId = await saveGhostChallenge({
         creatorName: username,
-        exercise,
-        goal: totalReps,
-        timestamps: repTimestamps
+        exercise: session.exercise,
+        goal: session.reps,
+        timestamps: repTimestamps,
       });
       if (ghostId) {
-        challengeUrl = `https://rep-coach-two.vercel.app?challenge=${ghostId}`;
+        challengeUrl = `${window.location.origin}?challenge=${ghostId}`;
       }
     }
 
-    const exName = exercise === 'plank' ? 'Plank (Hold)' : exercise.replace('_', ' ');
-    const statText = exercise === 'plank' ? `Hold Time: ${totalReps}s` : `Reps: ${totalReps}`;
-    const text = `🦾 Rep Coach | ${exName.toUpperCase()} | ${statText} | Form: ${formScore}% 🔥\nTry to beat me: ${challengeUrl}`;
-    
+    const metricLabel = isHold ? `Hold: ${session.reps}s` : `Reps: ${session.reps}`;
+    const text = `RepCoach | ${session.exercise.replace(/_/g, ' ').toUpperCase()} | ${metricLabel} | Quality: ${session.formScore}% | ${challengeUrl}`;
     if (navigator.clipboard) {
-      navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(text).catch(() => {});
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      setTimeout(() => setCopied(false), 2200);
     }
     setIsSharing(false);
   };
 
+  const handleExport = () => {
+    const md = generateExportableMovementReport({
+      username,
+      sessions: [session],
+      baselines: [],
+      coachingEvents: session.coachingEvents,
+      selectedSession: session,
+    });
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `repcoach-session-${session.exercise}-${new Date(session.endedAt).toISOString().slice(0, 10)}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const scoreColor =
+    session.formScore >= 80 ? 'text-lime-400' : session.formScore >= 55 ? 'text-amber-400' : 'text-red-400';
+
   return (
-    <div className="flex flex-col items-center min-h-screen pt-24 pb-12 px-6 relative z-10 overflow-y-auto w-full">
-      <div className="bg-slate-900/60 backdrop-blur-xl border border-slate-700/50 rounded-3xl p-8 md:p-12 w-full max-w-4xl shadow-2xl">
-        
-        <PRCelebration isNewPR={isNewPR} value={totalReps.toString()} />
-        <div className="text-center mb-10">
-          <div className="w-20 h-20 bg-lime-500/10 rounded-3xl flex items-center justify-center mx-auto mb-6 shadow-[0_0_30px_rgba(132,204,22,0.2)]">
-            <Medal className="w-10 h-10 text-lime-500" />
+    <div className="flex flex-col items-center min-h-screen pt-24 pb-16 px-4 sm:px-6 relative z-10 w-full max-w-4xl mx-auto">
+      <div className="surface-hero p-6 sm:p-10 w-full">
+        <PRCelebration isNewPR={isNewPR} value={String(session.reps)} />
+
+        <div className="text-center mb-8">
+          <div className="w-16 h-16 bg-lime-500/15 border border-lime-500/30 rounded-2xl flex items-center justify-center mx-auto mb-4">
+            <Medal className="w-8 h-8 text-lime-400" />
           </div>
-          <h1 className="text-4xl md:text-5xl font-black text-white tracking-tight mb-4">Workout Complete, {username}</h1>
-          <p className="text-slate-400 text-lg max-w-xl mx-auto leading-relaxed">
-            "{aiMessage}"
+          <h1 className="text-display text-white mb-2">Session Complete, {username}</h1>
+          <p className="text-body">
+            {session.exercise.replace(/_/g, ' ')} • Completed via{' '}
+            <span className="text-white font-semibold">{session.completionReason.replace(/_/g, ' ')}</span>
+            {baselineUpdated && ' • Movement Passport baseline updated'}
           </p>
+          {session.reps > 0 && (
+            <p className="text-xs text-lime-400/90 mt-2 font-medium">
+              {directTone
+                ? session.formScore >= 85
+                  ? 'Sharp work. Keep that standard on the next session.'
+                  : 'Tighten up the flagged deviations before adding volume.'
+                : session.formScore >= 85
+                ? 'Steady, controlled session — nice consistency.'
+                : 'Good effort. Focus on one coaching cue at a time next session.'}
+            </p>
+          )}
         </div>
 
-        {/* Save error banner */}
         {saveError && (
-          <div className="mb-6 p-4 bg-red-500/10 border border-red-500/30 rounded-2xl flex items-start gap-3">
-            <span className="text-red-400 text-lg mt-0.5">⚠️</span>
-            <div>
-              <div className="text-red-400 font-bold text-sm mb-1">Cloud sync failed</div>
-              <div className="text-red-300/80 text-xs leading-relaxed">{saveError}</div>
-            </div>
+          <div className="mb-6 p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs">
+            {saveError}
           </div>
         )}
 
-        {/* Newly Unlocked Achievements */}
         {unlockedBadges.length > 0 && (
-          <div className="mb-10 p-6 bg-gradient-to-r from-orange-500/10 to-yellow-500/10 border border-orange-500/20 rounded-2xl">
-            <h3 className="text-orange-400 font-bold uppercase tracking-widest text-sm mb-4 flex items-center gap-2">
-              <Trophy className="w-4 h-4" /> Achievements Unlocked
-            </h3>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {unlockedBadges.map(badge => (
-                <motion.div 
-                  initial={{ scale: 0.9, opacity: 0 }}
-                  animate={{ scale: 1, opacity: 1 }}
-                  transition={{ type: "spring", stiffness: 200, damping: 10 }}
-                  key={badge.id} 
-                  className="flex items-center gap-4 bg-slate-900/80 p-4 rounded-xl border border-orange-500/10"
-                >
-                  <div className="text-4xl">{badge.icon}</div>
+          <div className="mb-6 p-4 rounded-2xl bg-lime-500/10 border border-lime-500/25">
+            <div className="text-meta text-lime-400 mb-2 flex items-center gap-1.5">
+              <Trophy className="w-3.5 h-3.5" /> Badges Unlocked
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {unlockedBadges.map(b => (
+                <div key={b.id} className="flex items-center gap-3 p-3 rounded-xl bg-slate-900/60 border border-white/10">
+                  <span className="text-2xl">{b.icon}</span>
                   <div>
-                    <div className="font-bold text-white text-lg">{badge.title}</div>
-                    <div className="text-sm text-slate-400">{badge.description}</div>
+                    <div className="font-bold text-white text-sm">{b.title}</div>
+                    <div className="text-xs text-slate-400">{b.description}</div>
                   </div>
-                </motion.div>
+                </div>
               ))}
             </div>
           </div>
         )}
 
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-4 sm:gap-6 mb-10">
-          <div className="bg-slate-800/50 border border-slate-700/50 rounded-2xl p-6 text-center flex flex-col items-center justify-center">
-            <div className="text-xs text-slate-400 uppercase tracking-widest font-semibold mb-2 flex items-center gap-2">
-              <Activity className="w-4 h-4 text-lime-400" /> {exercise === 'plank' ? 'Hold (s)' : 'Reps'}
+        {/* Core KPIs */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-8">
+          <div className="surface-float p-4 text-center">
+            <div className="text-meta mb-1 flex items-center justify-center gap-1">
+              <Activity className="w-3.5 h-3.5 text-lime-400" /> {isHold ? 'Hold Time' : 'Reps'}
             </div>
-            <div className="text-4xl font-black text-white"><CountUpNumber value={totalReps} isKinetic className="text-7xl md:text-9xl font-black font-outfit" /></div>
+            <div className="text-3xl font-black text-white">{isHold ? `${session.reps}s` : session.reps}</div>
           </div>
-          <div className="bg-slate-800/50 border border-slate-700/50 rounded-2xl p-6 text-center flex flex-col items-center justify-center">
-            <div className="text-xs text-slate-400 uppercase tracking-widest font-semibold mb-2 flex items-center gap-2">
-              <CheckCircle2 className={`w-4 h-4 ${scoreColor}`} /> Form
+          <div className="surface-float p-4 text-center">
+            <div className="text-meta mb-1 flex items-center justify-center gap-1">
+              <CheckCircle2 className={`w-3.5 h-3.5 ${scoreColor}`} /> Assessed Quality
             </div>
-            <div className={`text-4xl font-black ${scoreColor}`}><ScrambleNumber value={formScore} />%</div>
+            <div className={`text-3xl font-black ${scoreColor}`}>{session.formScore}%</div>
           </div>
-          <div className="bg-slate-800/50 border border-slate-700/50 rounded-2xl p-6 text-center flex flex-col items-center justify-center">
-            <div className="text-xs text-slate-400 uppercase tracking-widest font-semibold mb-2 flex items-center gap-2">
-              <Timer className="w-4 h-4 text-purple-400" /> Time
+          <div className="surface-float p-4 text-center">
+            <div className="text-meta mb-1 flex items-center justify-center gap-1">
+              <Timer className="w-3.5 h-3.5 text-sky-400" /> Active Time
             </div>
-            <div className="text-4xl font-black text-white">{formatDuration(durationSeconds)}</div>
+            <div className="text-3xl font-black text-white">{formatDuration(session.durationSeconds)}</div>
+            {session.pauseDurationMs > 0 && (
+              <div className="text-[10px] text-slate-400 mt-0.5">Paused {formatDuration(Math.round(session.pauseDurationMs / 1000))}</div>
+            )}
           </div>
-          <div className="bg-slate-800/50 border border-slate-700/50 rounded-2xl p-6 text-center flex flex-col items-center justify-center">
-            <div className="text-xs text-slate-400 uppercase tracking-widest font-semibold mb-2 flex items-center gap-2">
-              <Flame className="w-4 h-4 text-orange-400" /> Cals
+          <div className="surface-float p-4 text-center">
+            <div className="text-meta mb-1 flex items-center justify-center gap-1">
+              <Flame className="w-3.5 h-3.5 text-orange-400" /> Consistency / Est. Cals
             </div>
-            <div className="text-4xl font-black text-white"><ScrambleNumber value={sessionCalories} /></div>
+            <div className="text-2xl font-black text-white">
+              {session.consistencyIndex !== null ? `${session.consistencyIndex}` : '—'}
+              <span className="text-xs font-medium text-slate-400"> / {sessionCalories} kcal</span>
+            </div>
           </div>
         </div>
-        
-        {/* Instant Highlight Replay */}
-        {bestRepFrames && bestRepFrames.length > 0 && (
-          <HighlightReplay frames={bestRepFrames} />
+
+        {/* Plank Isometric Breakdown */}
+        {isHold && session.holdBreakdown && (
+          <div className="surface-raised p-5 mb-8">
+            <div className="text-meta mb-3">Isometric Hold Breakdown (Tracked Separately from Reps)</div>
+            <div className="grid grid-cols-3 gap-3 text-center">
+              <div className="p-3 rounded-xl bg-lime-500/10 border border-lime-500/20">
+                <div className="text-xl font-bold text-lime-400">{Math.round(session.holdBreakdown.acceptableAlignmentMs / 1000)}s</div>
+                <div className="text-xs text-slate-300">Acceptable Alignment</div>
+              </div>
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20">
+                <div className="text-xl font-bold text-amber-400">{Math.round(session.holdBreakdown.deviationMs / 1000)}s</div>
+                <div className="text-xs text-slate-300">Deviation Observed</div>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-500/10 border border-slate-500/20">
+                <div className="text-xl font-bold text-slate-300">{Math.round(session.holdBreakdown.insufficientConfidenceMs / 1000)}s</div>
+                <div className="text-xs text-slate-300">Insufficient Confidence</div>
+              </div>
+            </div>
+          </div>
         )}
 
-        {/* AI Coach Analysis */}
-        <div className="bg-slate-900 border border-slate-700 rounded-2xl p-6 text-center mb-10">
-          <h3 className="text-sm uppercase tracking-widest text-slate-400 font-bold mb-2">AI Coach Analysis</h3>
-          <p className="text-white font-medium italic">"{aiMessage}"</p>
-          {specificTip && (
-            <div className="mt-4 bg-lime-500/10 border border-lime-500/30 p-3 rounded-lg text-lime-300 text-sm font-semibold">
-              <span className="font-bold text-lime-400">Pro Tip: </span> {specificTip}
-            </div>
-          )}
-        </div>
+        {/* Local Replay */}
+        {bestRepFrames && bestRepFrames.length > 0 && <HighlightReplay frames={bestRepFrames} />}
 
-        {totalReps > 0 && (
-          <div className="mb-10 bg-slate-800/30 rounded-2xl border border-slate-700/50 overflow-hidden">
-            <div className="max-h-[300px] overflow-y-auto">
-              <table className="w-full text-left border-collapse">
-                <thead className="bg-slate-800/80 sticky top-0 backdrop-blur-md z-10">
+        {/* Coaching Loop Events */}
+        {session.coachingEvents.length > 0 && (
+          <div className="surface-raised p-5 mb-8 space-y-2.5">
+            <div className="text-meta flex items-center gap-1.5 text-lime-400">
+              <Sparkles className="w-3.5 h-3.5" /> Adaptive Coaching Response Observations
+            </div>
+            {session.coachingEvents.map(ev => (
+              <div key={ev.id} className="p-3 rounded-xl bg-slate-900/50 border border-white/10 text-xs text-slate-300">
+                <div className="font-bold text-white mb-0.5">
+                  "{ev.cueLabel}" — <span className="uppercase text-lime-400">{ev.outcome.replace(/_/g, ' ')}</span>
+                </div>
+                <p>{ev.summary}</p>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Rep Forensics Table */}
+        {session.repRecords.length > 0 && (
+          <div className="surface-raised overflow-hidden mb-8">
+            <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between">
+              <span className="text-meta">Repetition Forensics (click a row to inspect)</span>
+              <span className="text-xs text-slate-400">
+                {session.assessedReps} assessed • {session.uncertainReps} uncertain/unassessed
+              </span>
+            </div>
+            <div className="max-h-[280px] overflow-y-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-900/80 sticky top-0 text-slate-400 uppercase">
                   <tr>
-                    <th className="py-4 px-6 text-xs text-slate-400 uppercase tracking-widest font-semibold border-b border-slate-700/50">Rep</th>
-                    <th className="py-4 px-6 text-xs text-slate-400 uppercase tracking-widest font-semibold border-b border-slate-700/50">Quality</th>
-                    <th className="py-4 px-6 text-xs text-slate-400 uppercase tracking-widest font-semibold border-b border-slate-700/50">Feedback</th>
+                    <th className="py-2.5 px-4">Rep</th>
+                    <th className="py-2.5 px-4">Assessment</th>
+                    <th className="py-2.5 px-4">ROM</th>
+                    <th className="py-2.5 px-4">Conf</th>
+                    <th className="py-2.5 px-4 text-right">Details</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-700/30">
-                  {results.map(rep => (
-                    <tr key={rep.repNumber} className="hover:bg-slate-700/10 transition-colors">
-                      <td className="py-4 px-6 font-bold text-white">
-                        {rep.repNumber}
-                        {rep.streak > 1 && <span className="ml-2 text-xs text-orange-400 bg-orange-400/10 px-2 py-0.5 rounded-full">{rep.streak}x Combo</span>}
-                      </td>
-                      <td className="py-4 px-6">
-                        {rep.goodForm ? (
-                          <span className="text-lime-400 text-sm font-semibold flex items-center gap-1"><CheckCircle2 className="w-4 h-4"/> Optimal</span>
+                <tbody className="divide-y divide-white/5">
+                  {session.repRecords.map(rep => (
+                    <tr
+                      key={rep.id}
+                      onClick={() => setInspectedRep(rep)}
+                      className="hover:bg-white/5 cursor-pointer"
+                    >
+                      <td className="py-2.5 px-4 font-bold text-white">#{rep.repNumber}</td>
+                      <td className="py-2.5 px-4">
+                        {rep.status === 'optimal' ? (
+                          <span className="text-lime-400 flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> Optimal</span>
+                        ) : rep.status === 'deviation_observed' ? (
+                          <span className="text-amber-400 flex items-center gap-1"><XOctagon className="w-3.5 h-3.5" /> {rep.observations[0]?.label || 'Deviation'}</span>
                         ) : (
-                          <span className="text-red-400 text-sm font-semibold flex items-center gap-1"><XOctagon className="w-4 h-4"/> Suboptimal</span>
+                          <span className="text-slate-400 flex items-center gap-1"><HelpCircle className="w-3.5 h-3.5" /> {rep.status.replace(/_/g, ' ')}</span>
                         )}
                       </td>
-                      <td className="py-4 px-6 text-sm text-slate-400 capitalize">
-                        {rep.errors.length === 0 ? '-' : rep.errors.map(e => e.replace(/_/g, ' ')).join(', ')}
+                      <td className="py-2.5 px-4 text-slate-300">{rep.romDeg !== undefined ? `${rep.romDeg}°` : '—'}</td>
+                      <td className="py-2.5 px-4 text-slate-300">{rep.confidenceScore}%</td>
+                      <td className="py-2.5 px-4 text-right text-lime-400">
+                        <Search className="w-3.5 h-3.5 inline" />
                       </td>
                     </tr>
                   ))}
@@ -375,28 +375,66 @@ export function SessionSummary({ userId, isGuest, username, results, exercise, d
           </div>
         )}
 
-        <div className="flex flex-col sm:flex-row gap-4 w-full">
-          <button 
+        {/* Optional Session Notes */}
+        <div className="surface-raised p-5 mb-8">
+          <div className="flex items-center justify-between mb-2">
+            <label htmlFor="session-notes" className="text-meta">Session Notes (Optional)</label>
+            {notesSaved && <span className="text-[11px] font-semibold text-lime-400">Saved</span>}
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              id="session-notes"
+              type="text"
+              maxLength={2000}
+              value={notes}
+              onChange={e => { setNotes(e.target.value); setNotesSaved(false); }}
+              placeholder="e.g., Camera slightly further left, felt steady on descent"
+              className="flex-1 bg-slate-900 border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-white"
+            />
+            <button
+              onClick={async () => {
+                await updateSessionNotes(userId, isGuest, session.id, notes);
+                setNotesSaved(true);
+              }}
+              className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-white/10 text-xs font-bold text-white"
+            >
+              Save Note
+            </button>
+          </div>
+        </div>
+
+        {/* Actions */}
+        <div className="flex flex-col sm:flex-row gap-3">
+          <button
+            onClick={handleExport}
+            className="surface-float border border-white/15 hover:border-lime-400/50 text-white font-semibold py-3 px-5 rounded-xl flex items-center justify-center gap-2 text-sm"
+          >
+            <Download className="w-4 h-4 text-lime-400" /> Export Report
+          </button>
+          <button
             onClick={handleShare}
             disabled={isSharing}
-            className="w-full sm:w-auto bg-lime-600/20 hover:bg-lime-600 border border-lime-500/50 hover:border-lime-500 text-lime-400 hover:text-white font-bold py-4 px-8 rounded-2xl flex items-center justify-center gap-3 transition-all active:scale-[0.98] shadow-[0_0_30px_rgba(132,204,22,0.15)] group"
+            className="surface-float border border-white/15 hover:border-sky-400/50 text-white font-semibold py-3 px-5 rounded-xl flex items-center justify-center gap-2 text-sm"
           >
-            {isSharing ? (
-              <span className="flex items-center gap-2"><span className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin"></span> Generating Challenge...</span>
-            ) : copied ? (
-              <span className="flex items-center gap-2 text-white"><CheckCircle2 className="w-5 h-5" /> Copied link!</span>
-            ) : (
-              <><Share2 className="w-5 h-5 group-hover:scale-110 transition-transform" /> Copy Challenge Link</>
-            )}
+            <Share2 className="w-4 h-4 text-sky-400" />
+            {copied ? 'Copied!' : isGuest ? 'Copy Summary' : 'Copy Ghost Link'}
+          </button>
+          <button
+            onClick={onOpenAnalytics}
+            className="surface-float border border-white/15 hover:border-white/30 text-white font-semibold py-3 px-5 rounded-xl text-sm"
+          >
+            Full Analytics
           </button>
           <button
             onClick={() => { sfx.playClick(); onRestart(); }}
-            className="flex-[2] bg-lime-500 hover:bg-lime-400 text-slate-900 rounded-2xl py-4 font-bold text-lg tracking-wide transition-all shadow-[0_0_20px_rgba(132,204,22,0.3)] hover:shadow-[0_0_30px_rgba(37,99,235,0.5)] flex items-center justify-center gap-2"
+            className="flex-1 bg-lime-500 hover:bg-lime-400 text-slate-950 font-bold py-3 px-6 rounded-xl flex items-center justify-center gap-2 text-sm"
           >
-            Finish Workout <ArrowRight className="w-5 h-5" />
+            Done <ArrowRight className="w-4 h-4" />
           </button>
         </div>
       </div>
+
+      {inspectedRep && <RepForensicsModal rep={inspectedRep} onClose={() => setInspectedRep(null)} />}
     </div>
   );
 }

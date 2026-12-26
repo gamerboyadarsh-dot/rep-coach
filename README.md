@@ -1,5 +1,7 @@
 # RepCoach — Personal Movement Intelligence
 
+**Live Deployment:** [https://rep-coach-two.vercel.app](https://rep-coach-two.vercel.app)
+
 RepCoach is a privacy-first, camera-based fitness coaching platform powered by on-device MediaPipe Pose Landmarker, deterministic movement analysis, personalized baselines, repetition-level forensics, confidence-aware assessment, and adaptive coaching.
 
 > **Disclaimer:** RepCoach is an observational fitness coaching platform, not a medical diagnostic device. Stop exercising and consult a qualified healthcare professional if you experience pain, dizziness, chest discomfort, or signs of injury.
